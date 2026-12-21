@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=rget
+GenericName=Download Manager
+Comment=Download files reliably: resume, retries, several connections
+Exec=@BIN@
+Icon=rget
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=download;downloader;http;resume;
+StartupNotify=true
+StartupWMClass=rget

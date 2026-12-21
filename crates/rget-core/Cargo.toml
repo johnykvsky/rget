@@ -1,0 +1,27 @@
+[package]
+name = "rget-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+futures-util = "0.3.34"
+hex = "0.4.3"
+httpdate = "1.0.4"
+md-5 = "0.11.0"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["stream", "http2", "rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["rt", "sync", "time", "fs", "macros", "net", "io-util"] }
+tokio-util = "0.7.20"
+tracing = "0.1.45"
+
+[dev-dependencies]
+axum = "0.8.9"
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }

@@ -1,0 +1,14 @@
+# Optional: run the rget background service with systemd instead of on demand.
+#   systemctl --user enable --now rget
+# The tray icon and "Show" need your graphical session's environment; most desktops
+# share it with systemd (dbus-update-activation-environment).
+[Unit]
+Description=rget download manager (background service)
+After=graphical-session.target
+
+[Service]
+ExecStart=@BIN@ daemon
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

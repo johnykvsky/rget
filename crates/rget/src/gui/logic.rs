@@ -1,0 +1,269 @@
+//! GUI logic that needs no window: filtering, selection, small helpers. Unit-tested.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use rget_core::model::{Download, Id, State};
+
+/// The status list on the left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Filter {
+    #[default]
+    All,
+    Active,
+    Queued,
+    Paused,
+    Done,
+    Failed,
+}
+
+impl Filter {
+    pub const ALL: [Filter; 6] = [
+        Filter::All,
+        Filter::Active,
+        Filter::Queued,
+        Filter::Paused,
+        Filter::Done,
+        Filter::Failed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::Active => "Active",
+            Filter::Queued => "Queued",
+            Filter::Paused => "Paused",
+            Filter::Done => "Finished",
+            Filter::Failed => "Failed",
+        }
+    }
+
+    pub fn matches(self, d: &Download) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Active => d.state == State::Running,
+            Filter::Queued => d.state == State::Queued,
+            Filter::Paused => d.state == State::Paused,
+            Filter::Done => d.state == State::Done,
+            Filter::Failed => d.state == State::Failed,
+        }
+    }
+
+    pub fn count(self, downloads: &[Download]) -> usize {
+        downloads.iter().filter(|d| self.matches(d)).count()
+    }
+}
+
+/// Multi-selection with click, Ctrl+click and Shift+click, like a file manager.
+#[derive(Debug, Default)]
+pub struct Selection {
+    ids: BTreeSet<Id>,
+    anchor: Option<Id>,
+}
+
+impl Selection {
+    /// `visible`: the ids in display order (for Shift ranges).
+    pub fn click(&mut self, id: Id, ctrl: bool, shift: bool, visible: &[Id]) {
+        if shift && let Some(anchor) = self.anchor {
+            let pos = |x: Id| visible.iter().position(|&v| v == x);
+            if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
+                if !ctrl {
+                    self.ids.clear();
+                }
+                self.ids.extend(&visible[a.min(b)..=a.max(b)]);
+                return;
+            }
+        }
+        if ctrl {
+            if !self.ids.remove(&id) {
+                self.ids.insert(id);
+            }
+        } else {
+            self.ids.clear();
+            self.ids.insert(id);
+        }
+        self.anchor = Some(id);
+    }
+
+    /// Right-click: keep a multi-selection that includes the row, else select just it.
+    pub fn right_click(&mut self, id: Id) {
+        if !self.ids.contains(&id) {
+            self.ids.clear();
+            self.ids.insert(id);
+            self.anchor = Some(id);
+        }
+    }
+
+    pub fn select_all(&mut self, visible: &[Id]) {
+        self.ids = visible.iter().copied().collect();
+    }
+
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.anchor = None;
+    }
+
+    /// Forgets ids that are no longer shown (removed, or filtered out).
+    pub fn retain_visible(&mut self, visible: &[Id]) {
+        self.ids.retain(|id| visible.contains(id));
+        if self.anchor.is_some_and(|a| !visible.contains(&a)) {
+            self.anchor = None;
+        }
+    }
+
+    pub fn contains(&self, id: Id) -> bool {
+        self.ids.contains(&id)
+    }
+
+    pub fn ids(&self) -> Vec<Id> {
+        self.ids.iter().copied().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The one selected id, if exactly one is selected.
+    pub fn single(&self) -> Option<Id> {
+        (self.ids.len() == 1).then(|| *self.ids.first().expect("one id"))
+    }
+}
+
+/// `~/x` → `$HOME/x`; relative paths are not accepted.
+pub fn expand_folder(s: &str) -> Result<PathBuf, String> {
+    let s = s.trim();
+    let path = match s.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+            PathBuf::from(home).join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(s),
+    };
+    if s.is_empty() {
+        return Err("choose a folder".into());
+    }
+    if !path.is_absolute() {
+        return Err("the folder must be a full path, like /home/you/Downloads".into());
+    }
+    Ok(path)
+}
+
+/// Parses "Name: value" lines (blank lines ignored).
+pub fn parse_headers(text: &str) -> Result<Vec<(String, String)>, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| match l.split_once(':') {
+            Some((k, v)) if !k.trim().is_empty() => {
+                Ok((k.trim().to_string(), v.trim().to_string()))
+            }
+            _ => Err(format!("bad header {l:?}: use Name: value")),
+        })
+        .collect()
+}
+
+/// The text shown in the window title: overall progress while something runs.
+pub fn title(downloads: &[Download]) -> String {
+    let running: Vec<&Download> = downloads
+        .iter()
+        .filter(|d| d.state == State::Running)
+        .collect();
+    if running.is_empty() {
+        return "rget".into();
+    }
+    let speed: u64 = running.iter().map(|d| d.speed).sum();
+    let (done, total) = running
+        .iter()
+        .filter_map(|d| d.total.map(|t| (d.downloaded, t)))
+        .fold((0u64, 0u64), |(a, b), (d, t)| (a + d, b + t));
+    let pct = (done * 100)
+        .checked_div(total)
+        .map(|p| format!("{p}% · "))
+        .unwrap_or_default();
+    format!("rget — {pct}{}/s", crate::fmt::human(speed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dl(id: Id, state: State) -> Download {
+        Download {
+            id,
+            url: format!("http://x/{id}"),
+            dir: "/dl".into(),
+            file_name: None,
+            options: Default::default(),
+            state,
+            downloaded: 50,
+            total: Some(100),
+            error: None,
+            sha256: None,
+            added_at: 0,
+            finished_at: None,
+            speed: 1024,
+            connections: 0,
+            retries: 0,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn filters() {
+        let l = [
+            dl(1, State::Running),
+            dl(2, State::Done),
+            dl(3, State::Done),
+            dl(4, State::Failed),
+        ];
+        assert_eq!(Filter::All.count(&l), 4);
+        assert_eq!(Filter::Active.count(&l), 1);
+        assert_eq!(Filter::Done.count(&l), 2);
+        assert_eq!(Filter::Queued.count(&l), 0);
+    }
+
+    #[test]
+    fn selection_like_a_file_manager() {
+        let visible = [10, 11, 12, 13, 14];
+        let mut s = Selection::default();
+        s.click(11, false, false, &visible);
+        s.click(13, false, true, &visible); // shift: range
+        assert_eq!(s.ids(), [11, 12, 13]);
+        s.click(10, true, false, &visible); // ctrl: add
+        assert_eq!(s.ids(), [10, 11, 12, 13]);
+        s.click(12, true, false, &visible); // ctrl: toggle off
+        assert_eq!(s.ids(), [10, 11, 13]);
+        s.click(14, false, false, &visible); // plain: only this
+        assert_eq!(s.single(), Some(14));
+        s.right_click(14);
+        assert_eq!(s.ids(), [14]);
+        s.select_all(&visible);
+        s.right_click(12); // inside the selection: keep it
+        assert_eq!(s.ids().len(), 5);
+        s.retain_visible(&[10, 12]);
+        assert_eq!(s.ids(), [10, 12]);
+    }
+
+    #[test]
+    fn folders_and_headers() {
+        assert!(expand_folder("~/Downloads").unwrap().ends_with("Downloads"));
+        assert!(expand_folder("~").unwrap().is_absolute());
+        assert_eq!(expand_folder("/data").unwrap(), PathBuf::from("/data"));
+        assert!(expand_folder("relative").is_err());
+        assert!(expand_folder("  ").is_err());
+        assert_eq!(
+            parse_headers("A: 1\n\n B :2 ").unwrap(),
+            [("A".into(), "1".into()), ("B".into(), "2".into())]
+        );
+        assert!(parse_headers("nocolon").is_err());
+    }
+
+    #[test]
+    fn window_title() {
+        assert_eq!(title(&[dl(1, State::Done)]), "rget");
+        assert_eq!(
+            title(&[dl(1, State::Running), dl(2, State::Running)]),
+            "rget — 50% · 2.0 KiB/s"
+        );
+    }
+}
