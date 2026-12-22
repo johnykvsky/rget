@@ -40,6 +40,12 @@ pub struct Config {
     pub retry_after: Option<u64>,
     /// Answer 503 while this many bodies are already streaming (0 = no limit).
     pub max_conns: usize,
+    /// The status for connections over the limit.
+    pub limit_status: u16,
+    /// Answer range requests with 206 even if `If-Range` does not match.
+    pub ignore_if_range: bool,
+    /// A different ETag in every response, like several machines behind one name.
+    pub etag_per_request: bool,
     /// Pause between 16 KiB chunks, to make transfers take time.
     pub chunk_delay: Duration,
 }
@@ -60,6 +66,9 @@ impl Default for Config {
             fail_count: 0,
             retry_after: None,
             max_conns: 0,
+            limit_status: 503,
+            ignore_if_range: false,
+            etag_per_request: false,
             chunk_delay: Duration::ZERO,
         }
     }
@@ -177,7 +186,11 @@ pub async fn handler(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Resp
         let over_limit = c.max_conns > 0 && srv.active.load(Ordering::SeqCst) >= c.max_conns;
         if c.fail_count > 0 || over_limit {
             c.fail_count = c.fail_count.saturating_sub(usize::from(!over_limit));
-            let mut r = Response::builder().status(if over_limit { 503 } else { c.fail_status });
+            let mut r = Response::builder().status(if over_limit {
+                c.limit_status
+            } else {
+                c.fail_status
+            });
             if let Some(s) = c.retry_after {
                 r = r.header(header::RETRY_AFTER, s.to_string());
             }
@@ -195,22 +208,31 @@ pub async fn handler(State(srv): State<Arc<Server>>, headers: HeaderMap) -> Resp
     };
 
     let data = srv.content(cfg.version, cfg.size);
-    let validator_ok = if_range
-        .as_deref()
-        .is_none_or(|v| v == etag(cfg.version) || v == last_modified(cfg.version));
+    let current_etag = if cfg.etag_per_request {
+        format!("\"r{}\"", srv.log.lock().unwrap().len())
+    } else {
+        etag(cfg.version)
+    };
+    let validator_ok = cfg.ignore_if_range
+        || if_range
+            .as_deref()
+            .is_none_or(|v| v == current_etag || v == last_modified(cfg.version));
     let range = match (&range, cfg.ranges && validator_ok) {
         (Some(r), true) => parse_range(r),
         _ => None,
     };
 
     let mut resp = Response::builder()
-        .header(header::ETAG, etag(cfg.version))
+        .header(header::ETAG, current_etag)
         .header(header::LAST_MODIFIED, last_modified(cfg.version));
     if cfg.ranges {
         resp = resp.header(header::ACCEPT_RANGES, "bytes");
     }
     if let Some(cd) = &cfg.content_disposition {
-        resp = resp.header(header::CONTENT_DISPOSITION, cd);
+        resp = resp.header(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_bytes(cd.as_bytes()).unwrap(),
+        );
     }
     let body = match range {
         Some((s, _)) if s >= cfg.size => {

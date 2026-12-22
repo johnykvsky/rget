@@ -24,17 +24,21 @@ job and tries to do it very well.
   itself is on disk. Interrupt rget any way you like — Ctrl-C, `kill -9`, power loss — and the
   download continues from where it was, never from corrupted data.
 - **Detects changed files.** On resume rget checks the server's ETag / Last-Modified
-  (`If-Range`). If the file changed on the server, it starts over instead of stitching old and
+  (`If-Range`, and again in the answer). If the file changed on the server, it starts over instead of stitching old and
   new data together.
 - **Automatic retries.** A connection that breaks or stalls (no data for 60 s) after
   delivering data reconnects at once and continues where it stopped. Server errors (5xx),
   rate limiting (429, honouring `Retry-After`), timeouts and connections cut right away are
   retried with exponential backoff. Errors that retrying cannot fix (404, 403, disk full…)
   stop immediately.
+- **Really several connections.** rget uses HTTP/1.1, because over HTTP/2 all requests to a
+  server share a single connection.
+- **Never two downloads in one file.** Partial files are locked while in use, also between the
+  background service and `rget get`.
 - **Polite to servers.** If a server refuses extra connections, rget uses fewer. Servers that
   don't support byte ranges get a single connection.
 - **Checksum verification.** `--checksum sha256=…` (also `sha1`, `md5`) verifies the finished
-  file. Without one, rget doesn't read the file again, so finishing costs nothing extra.
+  file; if it doesn't match, Resume downloads it again. Without one, rget doesn't read the file again, so finishing costs nothing extra.
 - **Safe filenames.** The name comes from the server (`Content-Disposition`) or the URL, is
   cleaned of path tricks (`../`), and never overwrites an existing file (`file (1).iso`).
   The server's modification time is applied to the file.
@@ -66,7 +70,7 @@ job and tries to do it very well.
 You need a Rust toolchain (1.95 or newer; install with [rustup](https://rustup.rs/)) and `make`.
 
 ```sh
-git clone <repository-url> rget
+git clone https://github.com/johnykvsky/rget.git
 cd rget
 make install                  # builds, then installs for you in ~/.local (no sudo)
 ```
@@ -228,7 +232,9 @@ Exit codes: `0` success, `1` error, `2` invalid arguments, `130` paused with Ctr
 ### Proxy
 
 rget honours the standard environment variables `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and
-`NO_PROXY`.
+`NO_PROXY`. SOCKS works too, e.g. `ALL_PROXY=socks5h://127.0.0.1:1080` (`socks5h` also looks up
+names through the proxy). The background service uses the variables it was started with: after
+changing them, run `rget shutdown`.
 
 ### Troubleshooting
 
@@ -262,7 +268,7 @@ The download itself works like this:
 1. A first request (`Range: bytes=0-`) learns the file's name, size, validators and whether
    the server supports byte ranges. Its body is not wasted: it becomes the first segment.
 2. More connections each take a segment and request it with a closed range plus `If-Range`.
-   Data is written in place into the preallocated `.part` file with positional writes.
+   Data is written in place into the preallocated (so a full disk shows at once) `.part` file with positional writes.
 3. About once a second: `fdatasync` the data, then atomically replace the control file
    (write → fsync → rename). The control file therefore never claims bytes that are not on disk.
 4. When all segments are complete: verify the size and checksum, apply the server's timestamp,
@@ -300,7 +306,7 @@ categories, schedulers and speed limits.
 
 ## License
 
-GPL-2.0-or-later. rget is an independent project inspired by uGet; it contains no uGet code.
+[MIT](LICENSE). rget is an independent project inspired by uGet; it contains no uGet code.
 
 ## Compared with uGet
 

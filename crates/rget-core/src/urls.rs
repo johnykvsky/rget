@@ -32,6 +32,14 @@ pub fn filter(urls: Vec<String>, needle: &str) -> Vec<String> {
         .collect()
 }
 
+/// Is `s` exactly one http(s) URL? Unlike [`extract`], this accepts every valid URL, also
+/// with characters that would end a link in running text (quotes, a final dot or bracket).
+pub fn is_url(s: &str) -> bool {
+    !s.contains(char::is_whitespace)
+        && reqwest::Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        && is_plausible(s)
+}
+
 fn find_scheme(s: &str) -> Option<usize> {
     let lower = s.to_ascii_lowercase();
     [lower.find("https://"), lower.find("http://")]
@@ -107,6 +115,27 @@ mod tests {
     fn comments_and_empty() {
         assert!(extract("# https://commented.out/file\n\n").is_empty());
         assert!(extract("").is_empty());
+    }
+
+    #[test]
+    fn single_urls() {
+        for ok in [
+            "https://a.com/it's.zip",
+            "https://a.com/x(1)",
+            "https://a.com/x)",
+            "http://a.com/v1.",
+        ] {
+            assert!(is_url(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a.com/x",
+            "ftp://a.com/x",
+            "https://",
+            "https://a.com/x https://b.com/y",
+        ] {
+            assert!(!is_url(bad), "{bad}");
+        }
     }
 
     #[test]

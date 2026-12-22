@@ -77,8 +77,6 @@ impl fmt::Display for Checksum {
     }
 }
 
-/// Hashes a file in one pass: always SHA-256, plus `extra` if it is a different algorithm.
-/// Returns `(sha256_hex, extra_hex)`.
 /// Hex digest of a file with one algorithm.
 pub fn hash_file(path: &Path, algo: Algo) -> std::io::Result<String> {
     fn digest<D: Digest>(mut file: std::fs::File) -> std::io::Result<String> {

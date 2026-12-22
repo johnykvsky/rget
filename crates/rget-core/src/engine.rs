@@ -10,8 +10,8 @@
 //!   largest remaining segment in half and takes the second half, so a slow connection
 //!   near the end does not hold up the whole download.
 
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +38,9 @@ const TICK: Duration = Duration::from_millis(100);
 /// at once instead of waiting. One cut sooner counts as a failure and waits (backoff), so a
 /// server that drops every connection straight away is not hammered.
 const RECONNECT_AFTER: u64 = 64 * 1024;
+/// How long to wait for a partial file that is in use. A download that was just stopped may
+/// need a moment to let go; one that is still running keeps it for longer than this.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
 
 /// What to download and how.
 #[derive(Debug, Clone)]
@@ -153,6 +156,9 @@ pub struct Finished {
 /// A client with sensible defaults for downloading.
 pub fn client() -> Result<Client, Error> {
     Client::builder()
+        // Over HTTP/2 all requests to a server share one TCP connection, so "several
+        // connections" would be a single one, with a single connection's speed.
+        .http1_only()
         .connect_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(30))
         .user_agent(concat!("rget/", env!("CARGO_PKG_VERSION")))
@@ -180,7 +186,7 @@ pub async fn download(
     std::fs::create_dir_all(&req.dir)?;
 
     let mut state = match &req.file_name {
-        Some(name) => Active::find(&req.dir, &filename::sanitize(name), &req.url)?,
+        Some(name) => Active::find(&req.dir, &filename::sanitize(name), &req.url).await?,
         None => None,
     };
     if let Some(s) = &state {
@@ -188,19 +194,33 @@ pub async fn download(
     }
 
     let mut failures = 0u32;
+    // The furthest any attempt got. Only getting further counts as progress: a server that
+    // cannot resume and always breaks off at the same place must not be retried forever.
+    let mut best = 0u64;
+    let mut stability = Stability::default();
     loop {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         progress.send_modify(|p| p.phase = Phase::Connecting);
-        let received_before = state.as_ref().map_or(0, |s| s.received);
 
         let err = match open(client, req, &url, &mut state, progress, cancel).await {
             Ok(Opened::Complete) => break,
             Ok(Opened::Again) => continue,
             Ok(Opened::Ready(first)) => {
                 let s = state.as_mut().expect("open() leaves state behind");
-                match transfer(client, req, &url, s, first, progress, cancel).await {
+                match transfer(
+                    client,
+                    req,
+                    &url,
+                    s,
+                    first,
+                    &mut stability,
+                    progress,
+                    cancel,
+                )
+                .await
+                {
                     Ok(()) => break,
                     Err(End::Fail(e)) => return Err(e),
                     Err(End::Restart(e)) => e,
@@ -211,7 +231,9 @@ pub async fn download(
         if !err.is_retryable() {
             return Err(err);
         }
-        if state.as_ref().map_or(0, |s| s.received) > received_before {
+        let reached = state.as_ref().map_or(0, |s| s.ctrl.downloaded());
+        if reached > best {
+            best = reached;
             failures = 0;
         }
         failures += 1;
@@ -239,32 +261,109 @@ pub async fn download(
 
 // ------------------------------------------------------------------ local state
 
-/// A download that has a `.part` file and a control file on disk.
+/// Whether the server gives the same answer (validator) every time.
+#[derive(Default)]
+struct Stability {
+    /// How often the remote file seemed to change.
+    changes: u32,
+    /// It answers differently each time, e.g. several machines behind one name with their own
+    /// ETags. Pieces from different answers cannot be combined: use one connection.
+    single: bool,
+}
+
+/// A download that has a `.part` file and a control file on disk. The `.part` file is locked
+/// while this exists, so no other download (or rget process) can write to it.
 struct Active {
     dir: PathBuf,
     name: String,
     file: Arc<File>,
     ctrl: Control,
-    /// Bytes written by this process (used to tell whether an attempt made progress).
-    received: u64,
+}
+
+/// Locks a partial file. False if another download is using it.
+fn try_lock(file: &File) -> bool {
+    match file.try_lock() {
+        Ok(()) => true,
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Error(e)) => {
+            // Some network filesystems have no locks; downloading must still work there.
+            tracing::debug!("cannot lock the partial file: {e}");
+            true
+        }
+    }
+}
+
+/// Is `file` still what `path` names? (It may have been renamed or deleted since.)
+fn is_same_file(file: &File, path: &Path) -> bool {
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Reserves the disk space, so that a full disk shows at the start and not hours later.
+fn allocate(file: &File, size: u64) -> std::io::Result<()> {
+    use rustix::fs::{FallocateFlags, fallocate};
+    use rustix::io::Errno;
+    if size == 0 {
+        return Ok(());
+    }
+    match fallocate(file, FallocateFlags::empty(), 0, size) {
+        Ok(()) => Ok(()),
+        // Not every filesystem can do this.
+        Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => file.set_len(size),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Deletes the partial data saved under `name`, if it belongs to `url` and is not in use.
+pub(crate) fn delete_partial(dir: &Path, name: &str, url: &str) -> std::io::Result<bool> {
+    let part = filename::part_path(dir, name);
+    let ctrl_path = filename::control_path(dir, name);
+    if Control::load(&ctrl_path)?.is_none_or(|c| c.url != url) {
+        return Ok(false);
+    }
+    match File::open(&part) {
+        Ok(file) => {
+            if !try_lock(&file) || !is_same_file(&file, &part) {
+                return Ok(false);
+            }
+            std::fs::remove_file(&part)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::remove_file(&ctrl_path)?;
+    Ok(true)
 }
 
 impl Active {
     /// Looks for earlier progress for `url` saved under `name` or one of its `name (N)` variants.
-    fn find(dir: &Path, name: &str, url: &str) -> Result<Option<Active>, Error> {
+    /// Skips progress that another download is working on.
+    async fn find(dir: &Path, name: &str, url: &str) -> Result<Option<Active>, Error> {
         for candidate in filename::candidates(name) {
             let part = filename::part_path(dir, &candidate);
             let ctrl_path = filename::control_path(dir, &candidate);
             if !part.exists() && !ctrl_path.exists() {
                 return Ok(None); // end of the taken names
             }
-            let Some(mut ctrl) = Control::load(&ctrl_path)? else {
-                continue;
-            };
-            if ctrl.url != url || !part.exists() {
+            if Control::load(&ctrl_path)?.is_none_or(|c| c.url != url) || !part.exists() {
                 continue;
             }
             let file = OpenOptions::new().read(true).write(true).open(&part)?;
+            let deadline = Instant::now() + LOCK_WAIT;
+            let mut locked = try_lock(&file);
+            while !locked && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                locked = try_lock(&file);
+            }
+            // While we waited, its owner may have finished (renaming it) or moved on.
+            if !locked || !is_same_file(&file, &part) {
+                continue;
+            }
+            let Some(mut ctrl) = Control::load(&ctrl_path)?.filter(|c| c.url == url) else {
+                continue;
+            };
             let len = file.metadata()?.len();
             let claimed_end = ctrl
                 .segments
@@ -287,28 +386,31 @@ impl Active {
                 name: candidate,
                 file: Arc::new(file),
                 ctrl,
-                received: 0,
             }));
         }
         unreachable!("candidates are endless")
     }
 
     fn create(dir: &Path, name: String, ctrl: Control) -> Result<Active, Error> {
+        let part = filename::part_path(dir, &name);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(filename::part_path(dir, &name))?;
-        if let Some(total) = ctrl.total {
-            file.set_len(total)?;
+            .open(&part)?;
+        // Lock before the control file exists: without one, nobody else touches the data.
+        try_lock(&file);
+        let prepared = allocate(&file, ctrl.total.unwrap_or(0))
+            .and_then(|()| ctrl.save(&filename::control_path(dir, &name)));
+        if let Err(e) = prepared {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.into());
         }
-        ctrl.save(&filename::control_path(dir, &name))?;
         Ok(Active {
             dir: dir.to_path_buf(),
             name,
             file: Arc::new(file),
             ctrl,
-            received: 0,
         })
     }
 
@@ -336,9 +438,7 @@ impl Active {
         self.ctrl
             .reset(total, etag, lm, resumable && total.is_some());
         self.file.set_len(0)?;
-        if let Some(t) = total {
-            self.file.set_len(t)?;
-        }
+        allocate(&self.file, total.unwrap_or(0))?;
         self.persist().await
     }
 }
@@ -384,7 +484,12 @@ async fn open(
 ) -> Result<Opened, Error> {
     if let Some(s) = state.as_mut() {
         if s.is_complete() {
-            return Ok(Opened::Complete);
+            let wanted = req.checksum.as_ref().map(|c| c.to_string());
+            if wanted.is_none() || s.ctrl.failed_checksum != wanted {
+                return Ok(Opened::Complete);
+            }
+            // This very data failed this very check before: get it again.
+            s.ctrl.resumable = false;
         }
         if s.ctrl.resumable && s.ctrl.total.is_some() {
             return Ok(Opened::Ready(None));
@@ -401,12 +506,20 @@ async fn open(
         }
     }
 
-    let rb = client
-        .get(url.clone())
-        .header(header::ACCEPT_ENCODING, "identity")
+    let get = || {
+        client
+            .get(url.clone())
+            .header(header::ACCEPT_ENCODING, "identity")
+    };
+    let ranged = get()
         .header(header::RANGE, "bytes=0-")
         .headers(request_headers(req)?);
-    let resp = send(rb, req.stall_timeout, cancel).await?;
+    let mut resp = send(ranged, req.stall_timeout, cancel).await?;
+    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        // An empty file has no byte 0 to start from. Ask without a range.
+        let plain = get().headers(request_headers(req)?);
+        resp = send(plain, req.stall_timeout, cancel).await?;
+    }
     let headers = resp.headers();
     let (etag, last_modified) = (
         header_string(headers, header::ETAG),
@@ -449,7 +562,11 @@ async fn open(
             }
         }
     }
-    publish(progress, state.as_ref().expect("state exists"));
+    let s = state.as_ref().expect("state exists");
+    publish(progress, s);
+    if s.is_complete() {
+        return Ok(Opened::Complete); // an empty file: nothing to transfer
+    }
     Ok(Opened::Ready(Some(resp)))
 }
 
@@ -471,7 +588,9 @@ async fn start_new(
         .as_deref()
         .map(filename::sanitize)
         .or_else(|| {
-            header_string(resp.headers(), header::CONTENT_DISPOSITION)
+            resp.headers()
+                .get(header::CONTENT_DISPOSITION)
+                .map(|v| filename::decode_header(v.as_bytes()))
                 .and_then(|v| filename::from_content_disposition(&v))
         })
         .or_else(|| filename::from_url(resp.url()))
@@ -480,7 +599,7 @@ async fn start_new(
 
     // An earlier run may have started this download before the name was known to it.
     if req.file_name.is_none()
-        && let Some(mut existing) = Active::find(&req.dir, &name, &req.url)?
+        && let Some(mut existing) = Active::find(&req.dir, &name, &req.url).await?
     {
         let resume = existing.ctrl.resumable
             && existing.ctrl.total.is_some()
@@ -611,17 +730,21 @@ impl Shared {
 }
 
 /// Runs workers until every segment is complete.
+#[allow(clippy::too_many_arguments)]
 async fn transfer(
     client: &Client,
     req: &Request,
     url: &Url,
     s: &mut Active,
     first: Option<reqwest::Response>,
+    stability: &mut Stability,
     progress: &watch::Sender<Progress>,
     cancel: &CancellationToken,
 ) -> Result<(), End> {
     let resumable = s.ctrl.resumable && s.ctrl.total.is_some();
-    let mut target = if resumable {
+    // Started from a response we got just now, not from progress made some time ago.
+    let fresh = first.is_some();
+    let mut target = if resumable && !stability.single {
         req.connections.max(1) as usize
     } else {
         1
@@ -640,6 +763,8 @@ async fn transfer(
             .clone()
             .filter(|e| !e.starts_with("W/"))
             .or_else(|| s.ctrl.last_modified.clone()),
+        etag: s.ctrl.etag.clone(),
+        last_modified: s.ctrl.last_modified.clone(),
     });
     let control_path = s.control_path();
     let workers_cancel = cancel.child_token();
@@ -661,6 +786,7 @@ async fn transfer(
 
     let mut failures = 0u32;
     let mut received_at_failure = 0u64;
+    let mut limited = false;
     let mut retry_at = Instant::now();
     let mut last_save = Instant::now();
     let mut tick = tokio::time::interval(TICK);
@@ -708,6 +834,12 @@ async fn transfer(
                     Err(err @ (WorkerError::Retry(_) | WorkerError::Refused(_))) if resumable => {
                         let refused = matches!(err, WorkerError::Refused(_));
                         let (WorkerError::Retry(e) | WorkerError::Refused(e)) = err else { unreachable!() };
+                        // A 403 or the like is final, unless it is how the server says
+                        // "too many connections": then others are (or were) working.
+                        limited |= refused && !workers.is_empty();
+                        if matches!(e, Error::Http(_)) && !limited {
+                            break Err(WorkerError::Fatal(e));
+                        }
                         let received = lock(&shared).received;
                         if received > received_at_failure {
                             failures = 0;
@@ -752,11 +884,7 @@ async fn transfer(
     // Stop the workers (they flush their buffers), then save the final state.
     workers_cancel.cancel();
     while workers.join_next().await.is_some() {}
-    {
-        let sh = lock(&shared);
-        s.ctrl = sh.ctrl.clone();
-        s.received += sh.received;
-    }
+    s.ctrl = lock(&shared).ctrl.clone();
     report_reconnects(&shared, progress);
     s.persist().await.map_err(End::Fail)?;
     publish(progress, s);
@@ -768,8 +896,14 @@ async fn transfer(
         Err(WorkerError::Fatal(e)) => Err(End::Fail(e)),
         Err(WorkerError::Retry(e) | WorkerError::Refused(e)) => Err(End::Restart(e)),
         Err(WorkerError::Changed(c)) => {
-            tracing::info!(name = %s.name, "remote file changed or lost range support; restarting");
-            s.reset(c.total, c.etag, c.last_modified, c.resumable)
+            // Different from the answer we got a moment ago, or different again: more likely
+            // a server that is never the same twice than a file that keeps changing.
+            stability.changes += 1;
+            stability.single |= fresh || stability.changes > 1;
+            tracing::info!(name = %s.name, single = stability.single, "remote file changed or lost range support; restarting");
+            // Not resumable: start over with whatever the server answers then.
+            let resumable = c.resumable && !stability.single;
+            s.reset(c.total, c.etag, c.last_modified, resumable)
                 .await
                 .map_err(End::Fail)?;
             publish(progress, s);
@@ -807,7 +941,7 @@ enum WorkerError {
     /// Temporary problem with this connection after it delivered data (e.g. a drop mid-stream).
     Retry(Error),
     /// Temporary problem before any data arrived (503, 429, refused...): the server may be
-    /// limiting connections.
+    /// limiting connections. Also other statuses (403...), which some servers use for that.
     Refused(Error),
     /// The download cannot continue.
     Fatal(Error),
@@ -843,6 +977,9 @@ struct Ctx {
     resumable: bool,
     /// `If-Range` value: strong ETag, else Last-Modified.
     validator: Option<String>,
+    /// What the server said about the file our data belongs to.
+    etag: Option<String>,
+    last_modified: Option<String>,
 }
 
 /// Downloads segment `seg` (using `first` if given), then keeps taking more work until none is left.
@@ -863,7 +1000,9 @@ async fn worker(
                 .await
             {
                 Ok(resp) => ctx.stream(seg, resp, &cancel).await,
-                Err(WorkerError::Retry(e)) => Err(WorkerError::Refused(e)),
+                Err(WorkerError::Retry(e) | WorkerError::Fatal(e @ Error::Http(_))) => {
+                    Err(WorkerError::Refused(e))
+                }
                 Err(e) => Err(e),
             },
         };
@@ -893,6 +1032,20 @@ async fn worker(
 }
 
 impl Ctx {
+    /// Do these response headers describe the file version our data belongs to?
+    fn is_same_version(&self, headers: &HeaderMap) -> bool {
+        fn strong(etag: &str) -> &str {
+            etag.trim_start_matches("W/")
+        }
+        let etag = header_string(headers, header::ETAG);
+        let modified = header_string(headers, header::LAST_MODIFIED);
+        match (&self.etag, &etag, &self.last_modified, &modified) {
+            (Some(a), Some(b), _, _) => strong(a) == strong(b),
+            (_, _, Some(a), Some(b)) => a == b,
+            _ => true, // nothing to compare
+        }
+    }
+
     /// Asks for the rest of segment `seg`.
     async fn request(
         &self,
@@ -942,6 +1095,8 @@ impl Ctx {
         };
         match resp.status() {
             StatusCode::PARTIAL_CONTENT => match parse_content_range(headers) {
+                // Some servers ignore If-Range and send a piece of the new file.
+                Some((_, t)) if !self.is_same_version(headers) => Err(changed(t, true)),
                 Some((start, t)) if start == pos && t == total => Ok(resp),
                 Some((_, t)) if t != total => Err(changed(t, true)),
                 _ => Err(WorkerError::Retry(Error::BadResponse(format!(
@@ -1056,7 +1211,7 @@ impl Ctx {
 // ------------------------------------------------------------------ finish
 
 async fn finish(
-    s: Active,
+    mut s: Active,
     req: &Request,
     progress: &watch::Sender<Progress>,
 ) -> Result<Finished, Error> {
@@ -1077,6 +1232,7 @@ async fn finish(
     if let Some(expected) = &req.checksum {
         let actual = actual.unwrap_or_default();
         if actual != expected.hex {
+            s.ctrl.failed_checksum = Some(expected.to_string());
             s.persist().await?;
             return Err(Error::ChecksumMismatch {
                 expected: expected.to_string(),

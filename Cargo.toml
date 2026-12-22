@@ -4,8 +4,9 @@ members = ["crates/rget-core", "crates/rget"]
 
 [workspace.package]
 edition = "2024"
-license = "GPL-2.0-or-later"
-version = "0.0.2"
+license = "MIT"
+version = "0.0.3"
+rust-version = "1.95"
 
 [profile.release]
 lto = "thin"

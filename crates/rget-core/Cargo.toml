@@ -3,6 +3,7 @@ name = "rget-core"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 futures-util = "0.3.34"
@@ -10,7 +11,8 @@ hex = "0.4.3"
 httpdate = "1.0.4"
 md-5 = "0.11.0"
 percent-encoding = "2.3.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["stream", "http2", "rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["stream", "rustls", "socks"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = "0.11.0"

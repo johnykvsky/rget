@@ -545,3 +545,186 @@ async fn survives_repeated_hard_kills() {
     assert!(std::fs::read(&fin.path).unwrap() == srv.expected());
     assert!(leftovers(dir.path()).is_empty());
 }
+
+// ---------------------------------------------------------------- awkward servers and conflicts
+
+/// Two downloads of the same URL into the same folder must not write to the same file.
+#[tokio::test]
+async fn same_url_twice_at_once_uses_two_files() {
+    let srv = serve().await;
+    big_slow_server(&srv);
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = multi_request(srv.url("/big.bin"), dir.path(), 2);
+    let first = tokio::spawn({
+        let req = req.clone();
+        async move { run(&req).await.0 }
+    });
+    while !dir.path().join("big.bin.part.rget").exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Slow enough that the first is still running after the second waited for the lock.
+    srv.set(|c| c.chunk_delay = Duration::from_millis(5));
+    req.file_name = Some("big.bin".into());
+    let second = run(&req).await.0.unwrap();
+    let first = first.await.unwrap().unwrap();
+    assert_ne!(first.path, second.path);
+    for p in [&first.path, &second.path] {
+        assert!(std::fs::read(p).unwrap() == srv.expected());
+    }
+    assert!(leftovers(dir.path()).is_empty());
+}
+
+/// A server that ignores If-Range sends pieces of the new file: never mix them with the old.
+#[tokio::test]
+async fn detects_a_changed_file_when_if_range_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_and_cancel_at_1mib(dir.path()).await;
+    srv.set(|c| {
+        c.version = 2;
+        c.ignore_if_range = true;
+    });
+    let (res, _) = run(&fast_request(srv.url("/big.iso"), dir.path())).await;
+    assert!(std::fs::read(res.unwrap().path).unwrap() == srv.expected());
+}
+
+/// "Several connections" must be several TCP connections, so HTTP/2 (which shares one) must
+/// not be offered in the TLS handshake.
+#[tokio::test]
+async fn does_not_offer_http2() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/x", listener.local_addr().unwrap());
+    let hello = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).await.unwrap();
+        let mut body = vec![0u8; u16::from_be_bytes([head[3], head[4]]) as usize];
+        s.read_exact(&mut body).await.unwrap();
+        (head[0], body)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = fast_request(url, dir.path());
+    req.retry.max_retries = 0;
+    assert!(run(&req).await.0.is_err());
+    let (kind, hello) = hello.await.unwrap();
+    assert_eq!(kind, 0x16, "a TLS handshake");
+    assert!(!hello.windows(3).any(|w| w == b"\x02h2"), "offers HTTP/2");
+}
+
+#[tokio::test]
+async fn gives_up_when_restarts_never_get_further() {
+    let srv = serve().await;
+    srv.set(|c| {
+        c.ranges = false;
+        c.drop_after = 500 * 1024;
+        c.drop_count = usize::MAX;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = fast_request(srv.url("/data.bin"), dir.path());
+    req.retry.max_retries = 2;
+    let res = tokio::time::timeout(Duration::from_secs(10), run(&req)).await;
+    let (res, _) = res.expect("retries forever");
+    assert!(matches!(res, Err(Error::Network(_))), "{res:?}");
+    assert!(srv.log().len() <= 5, "{} requests", srv.log().len());
+}
+
+#[tokio::test]
+async fn forbidden_extra_connections_are_a_limit_not_a_failure() {
+    let srv = serve().await;
+    big_slow_server(&srv);
+    srv.set(|c| {
+        c.max_conns = 1;
+        c.limit_status = 403;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (res, _) = run(&multi_request(srv.url("/big.bin"), dir.path(), 4)).await;
+    assert!(std::fs::read(res.unwrap().path).unwrap() == srv.expected());
+}
+
+#[tokio::test]
+async fn forbidden_on_resume_is_still_fatal() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_and_cancel_at_1mib(dir.path()).await;
+    srv.set(|c| {
+        c.fail_status = 403;
+        c.fail_count = usize::MAX;
+    });
+    let before = srv.log().len();
+    let mut req = fast_request(srv.url("/big.iso"), dir.path());
+    req.file_name = Some("big.iso".into());
+    let (res, _) = run(&req).await;
+    assert!(matches!(res, Err(Error::Http(403))), "{res:?}");
+    assert_eq!(srv.log().len(), before + 1);
+}
+
+#[tokio::test]
+async fn different_etag_every_time_falls_back_to_one_connection() {
+    let srv = serve().await;
+    big_slow_server(&srv);
+    srv.set(|c| c.etag_per_request = true);
+    let dir = tempfile::tempdir().unwrap();
+    let (res, _) = run(&multi_request(srv.url("/big.bin"), dir.path(), 4)).await;
+    assert!(std::fs::read(res.unwrap().path).unwrap() == srv.expected());
+}
+
+#[tokio::test]
+async fn downloads_again_after_a_checksum_mismatch() {
+    let srv = serve().await;
+    srv.set(|c| c.version = 2); // stands for data damaged on the way
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = fast_request(srv.url("/a.bin"), dir.path());
+    let good = hex::encode(sha2::Sha256::digest(content(
+        1,
+        srv.cfg.lock().unwrap().size,
+    )));
+    req.checksum = Some(format!("sha256={good}").parse().unwrap());
+    let (res, p) = run(&req).await;
+    assert!(matches!(res, Err(Error::ChecksumMismatch { .. })));
+
+    srv.set(|c| c.version = 1);
+    req.file_name = p.file_name;
+    let fin = run(&req).await.0.unwrap();
+    assert_eq!(fin.path, dir.path().join("a.bin"));
+    assert!(std::fs::read(&fin.path).unwrap() == srv.expected());
+}
+
+#[tokio::test]
+async fn downloads_empty_files() {
+    let srv = serve().await;
+    srv.set(|c| c.size = 0);
+    let dir = tempfile::tempdir().unwrap();
+    for (ranges, name) in [(true, "answers-416"), (false, "answers-200")] {
+        srv.set(|c| c.ranges = ranges);
+        let (res, _) = run(&fast_request(srv.url(&format!("/{name}")), dir.path())).await;
+        assert_eq!(res.unwrap().size, 0);
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"");
+    }
+    assert!(leftovers(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn takes_utf8_names_from_the_server() {
+    let srv = serve().await;
+    srv.set(|c| c.content_disposition = Some("attachment; filename=\"zażółć.txt\"".into()));
+    let dir = tempfile::tempdir().unwrap();
+    let (res, _) = run(&fast_request(srv.url("/x"), dir.path())).await;
+    assert_eq!(res.unwrap().path, dir.path().join("zażółć.txt"));
+}
+
+/// The space is really reserved (where the filesystem can), not just promised.
+#[tokio::test]
+async fn reserves_disk_space_at_the_start() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let probe = std::fs::File::create(dir.path().join("probe")).unwrap();
+    if rustix::fs::fallocate(&probe, rustix::fs::FallocateFlags::empty(), 0, 4096).is_err() {
+        return;
+    }
+    let _srv = start_and_cancel_at_1mib(dir.path()).await;
+    let meta = std::fs::metadata(dir.path().join("big.iso.part")).unwrap();
+    assert!(
+        meta.blocks() * 512 >= meta.len(),
+        "{} blocks",
+        meta.blocks()
+    );
+}

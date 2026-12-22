@@ -38,3 +38,22 @@ jobs:
 
       - name: Tests
         run: make test
+
+  # Known security problems in the dependencies (rustsec.org).
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo audit
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit

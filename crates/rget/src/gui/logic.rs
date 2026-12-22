@@ -1,9 +1,13 @@
 //! GUI logic that needs no window: filtering, selection, small helpers. Unit-tested.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use rget_core::ipc::Skipped;
 use rget_core::model::{Download, Id, State};
+
+/// Bigger files dropped on the window are not lists of links.
+const MAX_TEXT: u64 = 8 * 1024 * 1024;
 
 /// The status list on the left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -148,6 +152,41 @@ pub fn expand_folder(s: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Reads a text file dropped on the window, refusing big ones and things that are not files.
+pub fn read_dropped(path: &Path) -> Result<String, String> {
+    let fail = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
+    let meta = std::fs::metadata(path).map_err(fail)?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    if meta.len() > MAX_TEXT {
+        return Err(format!("{} is too big for a list of links", path.display()));
+    }
+    let bytes = std::fs::read(path).map_err(fail)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// One line for the status bar about an add.
+pub fn added_message(added: usize, skipped: &[Skipped]) -> String {
+    let mut parts = Vec::new();
+    match added {
+        0 => {}
+        1 => parts.push("Added 1 download".to_string()),
+        n => parts.push(format!("Added {n} downloads")),
+    }
+    match skipped {
+        [] => {}
+        [s] => parts.push(format!("Skipped {}: {}", s.url, s.reason)),
+        [s, ..] => parts.push(format!(
+            "Skipped {}, e.g. {}: {}",
+            skipped.len(),
+            s.url,
+            s.reason
+        )),
+    }
+    parts.join(" · ")
+}
+
 /// Parses "Name: value" lines (blank lines ignored).
 pub fn parse_headers(text: &str) -> Result<Vec<(String, String)>, String> {
     text.lines()
@@ -256,6 +295,32 @@ mod tests {
             [("A".into(), "1".into()), ("B".into(), "2".into())]
         );
         assert!(parse_headers("nocolon").is_err());
+    }
+
+    #[test]
+    fn dropped_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("links.txt");
+        std::fs::write(&p, "http://x/a").unwrap();
+        assert_eq!(read_dropped(&p).unwrap(), "http://x/a");
+        assert!(read_dropped(dir.path()).is_err());
+        let big = std::fs::File::create(&p).unwrap();
+        big.set_len(MAX_TEXT + 1).unwrap();
+        assert!(read_dropped(&p).unwrap_err().contains("too big"));
+    }
+
+    #[test]
+    fn add_messages() {
+        let skip = |u: &str| Skipped {
+            url: u.into(),
+            reason: "already in the list as #1".into(),
+        };
+        assert_eq!(added_message(1, &[]), "Added 1 download");
+        assert_eq!(
+            added_message(2, &[skip("http://x/a")]),
+            "Added 2 downloads · Skipped http://x/a: already in the list as #1"
+        );
+        assert!(added_message(0, &[skip("a"), skip("b")]).starts_with("Skipped 2, e.g. a:"));
     }
 
     #[test]

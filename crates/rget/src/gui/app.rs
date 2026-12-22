@@ -14,7 +14,7 @@ use super::backend::{Backend, Snapshot};
 use super::dialogs::{
     AddDialog, BatchDialog, Outcome, RemoveDialog, SettingsDialog, read_clipboard,
 };
-use super::logic::{Filter, Selection, title};
+use super::logic::{Filter, Selection, read_dropped, title};
 use crate::fmt::{hms, human};
 
 const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
@@ -475,7 +475,7 @@ impl App {
             }
             if let Some((m, _)) = &self.message {
                 ui.separator();
-                ui.label(m);
+                ui.add(egui::Label::new(m).truncate()).on_hover_text(m);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.weak(format!("rget {}", env!("CARGO_PKG_VERSION")));
@@ -803,19 +803,9 @@ impl App {
             }
             // Text files dropped on the window: add the links in them.
             for f in &i.raw.dropped_files {
-                let path = f.path();
-                {
-                    match std::fs::read(path) {
-                        Ok(bytes) => {
-                            acts.push(Action::Paste(String::from_utf8_lossy(&bytes).into_owned()))
-                        }
-                        Err(e) => {
-                            self.message = Some((
-                                format!("Could not read {}: {e}", path.display()),
-                                Instant::now(),
-                            ))
-                        }
-                    }
+                match read_dropped(f.path()) {
+                    Ok(text) => acts.push(Action::Paste(text)),
+                    Err(e) => self.message = Some((e, Instant::now())),
                 }
             }
         });
@@ -932,10 +922,7 @@ impl App {
                         ui.label(RichText::new(icon::DOWNLOAD_SIMPLE).size(48.0));
                         ui.heading(format!("rget {}", env!("CARGO_PKG_VERSION")));
                         ui.label("A simple, reliable download manager.");
-                        ui.hyperlink_to(
-                            "Licence: GPL-2.0-or-later",
-                            "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
-                        );
+                        ui.hyperlink_to("Licence: MIT", "https://opensource.org/license/mit");
                         ui.add_space(8.0);
                         if ui.button("Close").clicked()
                             || ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter))
@@ -980,8 +967,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.snap = self.backend.snapshot();
-        if let Some(m) = self.backend.take_messages().pop() {
-            self.say(m);
+        let messages = self.backend.take_messages();
+        if !messages.is_empty() {
+            self.say(messages.join(" · "));
         }
         if let Some((_, at)) = &self.message {
             match MESSAGE_TIME.checked_sub(at.elapsed()) {

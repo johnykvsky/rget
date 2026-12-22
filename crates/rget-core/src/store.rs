@@ -25,7 +25,7 @@ pub struct Store {
     dirty: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Data {
     version: u32,
     next_id: Id,
@@ -147,29 +147,51 @@ impl Store {
         }
     }
 
+    /// Makes a change and saves it. If it cannot be saved, it is undone.
+    fn commit<T>(&mut self, change: impl FnOnce(&mut Data) -> T) -> Result<T> {
+        let (before, was_dirty) = (self.data.clone(), self.dirty);
+        let out = change(&mut self.data);
+        if let Err(e) = self.save() {
+            (self.data, self.dirty) = (before, was_dirty);
+            return Err(e);
+        }
+        Ok(out)
+    }
+
     pub fn insert(&mut self, new: &NewDownload, dir: &Path, state: State) -> Result<Id> {
-        self.data.next_id = self
-            .data
-            .next_id
-            .max(self.data.downloads.iter().map(|r| r.id).max().unwrap_or(0))
-            + 1;
-        let id = self.data.next_id;
-        self.data.downloads.push(Record {
-            id,
-            url: new.url.clone(),
-            dir: dir.to_path_buf(),
-            file_name: new.file_name.clone(),
-            options: new.options.clone(),
-            state,
-            downloaded: 0,
-            total: None,
-            error: None,
-            sha256: None,
-            added_at: now_unix(),
-            finished_at: None,
-        });
-        self.save()?;
-        Ok(id)
+        let ids = self.insert_all(&[(new.clone(), dir.to_path_buf())], state)?;
+        Ok(ids[0])
+    }
+
+    /// Adds downloads (each with its folder) and saves once: all of them are added, or none.
+    pub fn insert_all(&mut self, new: &[(NewDownload, PathBuf)], state: State) -> Result<Vec<Id>> {
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.commit(|data| {
+            let last = data.downloads.iter().map(|r| r.id).max().unwrap_or(0);
+            data.next_id = data.next_id.max(last);
+            let mut ids = Vec::with_capacity(new.len());
+            for (new, dir) in new {
+                data.next_id += 1;
+                ids.push(data.next_id);
+                data.downloads.push(Record {
+                    id: data.next_id,
+                    url: new.url.clone(),
+                    dir: dir.clone(),
+                    file_name: new.file_name.clone(),
+                    options: new.options.clone(),
+                    state,
+                    downloaded: 0,
+                    total: None,
+                    error: None,
+                    sha256: None,
+                    added_at: now_unix(),
+                    finished_at: None,
+                });
+            }
+            ids
+        })
     }
 
     pub fn get(&self, id: Id) -> Option<Download> {
@@ -200,13 +222,13 @@ impl Store {
             .map(|r| r.id)
     }
 
-    /// Saves every stored field of `d`.
-    pub fn update(&mut self, d: &Download) -> Result<()> {
+    /// Replaces every stored field of `d` in memory; call [`Store::flush`] to write it.
+    /// The list must always say what is really happening, even while the disk is full.
+    pub fn update(&mut self, d: &Download) {
         if let Some(r) = self.data.downloads.iter_mut().find(|r| r.id == d.id) {
             *r = Record::from(d);
-            self.save()?;
+            self.dirty = true;
         }
-        Ok(())
     }
 
     /// Records progress in memory; written by the next save or [`Store::flush`].
@@ -227,27 +249,27 @@ impl Store {
         }
     }
 
-    pub fn delete(&mut self, id: Id) -> Result<()> {
-        let before = self.data.downloads.len();
-        self.data.downloads.retain(|r| r.id != id);
-        if self.data.downloads.len() != before {
-            self.save()?;
+    pub fn delete(&mut self, ids: &[Id]) -> Result<()> {
+        if !self.data.downloads.iter().any(|r| ids.contains(&r.id)) {
+            return Ok(());
         }
-        Ok(())
+        self.commit(|data| data.downloads.retain(|r| !ids.contains(&r.id)))
     }
 
     /// Removes all downloads in `state`; returns how many.
     pub fn delete_state(&mut self, state: State) -> Result<usize> {
-        let before = self.data.downloads.len();
-        self.data.downloads.retain(|r| r.state != state);
-        let n = before - self.data.downloads.len();
+        let n = self
+            .data
+            .downloads
+            .iter()
+            .filter(|r| r.state == state)
+            .count();
         if n > 0 {
-            self.save()?;
+            self.commit(|data| data.downloads.retain(|r| r.state != state))?;
         }
         Ok(n)
     }
 
-    /// Downloads left "running" by a daemon that stopped go back to the queue.
     /// Downloads still marked running when the service starts were cut off by a crash or a
     /// kill (a normal shutdown queues them again). They come back paused, so nothing starts
     /// downloading by surprise; their progress is kept and Resume continues them.
@@ -273,11 +295,10 @@ impl Store {
     }
 
     pub fn save_settings(&mut self, s: &Settings) -> Result<()> {
-        self.data.settings = s.clone();
-        self.save()
+        self.commit(|data| data.settings = s.clone())
     }
 
-    /// Writes pending progress counters, if any.
+    /// Writes pending changes, if any. After an error they stay pending.
     pub fn flush(&mut self) -> Result<()> {
         if self.dirty { self.save() } else { Ok(()) }
     }
@@ -347,7 +368,8 @@ mod tests {
         assert_eq!(s.find_url("http://x/c.iso"), None);
 
         d.state = State::Running;
-        s.update(&d).unwrap();
+        s.update(&d);
+        s.flush().unwrap();
         s.update_progress(a, Some("a.iso"), 10, Some(100));
         s.update_progress(a, None, 20, Some(100));
         let d = s.get(a).unwrap();
@@ -359,7 +381,7 @@ mod tests {
         assert_eq!(s.pause_interrupted().unwrap(), 1);
         assert_eq!(s.get(a).unwrap().state, State::Paused);
 
-        s.delete(a).unwrap();
+        s.delete(&[a]).unwrap();
         assert!(s.get(a).is_none());
         assert_eq!(s.list().len(), 1);
         // Ids are never reused.
@@ -401,6 +423,32 @@ mod tests {
             0o600
         );
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn unsaved_changes_are_undone_or_kept_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("downloads.json");
+        let mut s = Store::open(&path).unwrap();
+        let new = NewDownload::new("http://x/a");
+        let id = s.insert(&new, Path::new("/dl"), State::Queued).unwrap();
+
+        // A folder in place of the temporary file: saving fails.
+        let block = path.with_extension("json.tmp");
+        std::fs::create_dir(&block).unwrap();
+        assert!(s.insert(&new, Path::new("/dl"), State::Queued).is_err());
+        assert_eq!(s.list().len(), 1, "a failed add leaves nothing behind");
+        assert!(s.delete(&[id]).is_err());
+        assert_eq!(s.list().len(), 1);
+        let mut d = s.get(id).unwrap();
+        d.state = State::Done;
+        s.update(&d);
+        assert!(s.flush().is_err());
+        assert_eq!(s.get(id).unwrap().state, State::Done);
+
+        std::fs::remove_dir(&block).unwrap();
+        s.flush().unwrap();
+        assert_eq!(Store::open(&path).unwrap().list()[0].state, State::Done);
     }
 
     #[test]

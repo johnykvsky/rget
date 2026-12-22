@@ -104,6 +104,10 @@ async fn run(
         ctx.request_repaint();
     };
 
+    // A request that got no answer because the connection broke: sent once more after
+    // reconnecting, so that e.g. an added download is not lost.
+    let mut unanswered: Option<Request> = None;
+
     loop {
         if quitting.load(Ordering::SeqCst) {
             return;
@@ -134,6 +138,16 @@ async fn run(
             });
         }
 
+        if let Some(req) = unanswered.take() {
+            match client.call(&req).await {
+                Ok(resp) => handle(resp, &req, &update, &say),
+                Err(e) => {
+                    say(format!("Error: the background service did not answer: {e}"));
+                    continue;
+                }
+            }
+        }
+
         let mut tick = tokio::time::interval(REFRESH);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -141,7 +155,11 @@ async fn run(
                 Some(req) = rx.recv() => {
                     match client.call(&req).await {
                         Ok(resp) => handle(resp, &req, &update, &say),
-                        Err(_) => break, // reconnect
+                        Err(_) => {
+                            // Reconnect. Stopping the service breaks the connection by itself.
+                            unanswered = Some(req).filter(|r| !matches!(r, Request::Shutdown));
+                            break;
+                        }
                     }
                     tick.reset_immediately();
                 }
@@ -205,15 +223,7 @@ type Update<'a> = &'a dyn Fn(&dyn Fn(&mut Snapshot) -> bool);
 fn handle(resp: Response, req: &Request, update: Update<'_>, say: &dyn Fn(String)) {
     match resp {
         Response::Added { ids, skipped } => {
-            if !ids.is_empty() {
-                say(match ids.len() {
-                    1 => "Added 1 download".into(),
-                    n => format!("Added {n} downloads"),
-                });
-            }
-            for s in skipped {
-                say(format!("Skipped {}: {}", s.url, s.reason));
-            }
+            say(super::logic::added_message(ids.len(), &skipped));
         }
         Response::Config { settings } => update(&|s| {
             s.settings = Some(settings.clone());

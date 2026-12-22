@@ -70,6 +70,8 @@ fn spawn_daemon() -> anyhow::Result<()> {
         .stderr(log)
         // Own process group: Ctrl-C in this terminal must not stop the daemon.
         .process_group(0)
+        // Not the folder rget was called from: that would keep e.g. a USB drive in use.
+        .current_dir("/")
         .spawn()
         .context("cannot start the rget daemon")?;
     Ok(())

@@ -4,7 +4,7 @@
 //! requests, finished downloads, timer ticks), so there are no locks to get wrong.
 //! [`Handle`] is the cheap, cloneable way to talk to it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -112,6 +112,7 @@ pub fn start(
         tx: tx.clone(),
         shutdown: None,
         last_flush: Instant::now(),
+        save_failed: false,
         events,
     };
     let task = tokio::spawn(actor.run(rx));
@@ -128,6 +129,8 @@ struct Actor {
     /// Set while shutting down: who to answer, and the deadline.
     shutdown: Option<(oneshot::Sender<Response>, Instant)>,
     last_flush: Instant,
+    /// The last attempt to save the list failed (logged once, not every few seconds).
+    save_failed: bool,
     events: Option<mpsc::UnboundedSender<Event>>,
 }
 
@@ -218,12 +221,13 @@ impl Actor {
                         State::Running => n += usize::from(self.stop(d.id, Stop::Pause)),
                         State::Queued => {
                             d.state = State::Paused;
-                            self.store.update(&d)?;
+                            self.store.update(&d);
                             n += 1;
                         }
                         _ => {}
                     }
                 }
+                self.store.flush()?;
                 Response::Count { count: n }
             }
             Request::Resume { ids } => {
@@ -232,27 +236,32 @@ impl Actor {
                     if matches!(d.state, State::Paused | State::Failed) {
                         d.state = State::Queued;
                         d.error = None;
-                        self.store.update(&d)?;
+                        self.store.update(&d);
                         n += 1;
                     }
                 }
+                self.store.flush()?;
                 Response::Count { count: n }
             }
             Request::Remove { ids, delete_files } => {
-                let mut n = 0;
-                for d in self.select(&ids)? {
-                    if self.running.contains_key(&d.id) {
-                        // Files are deleted once the download task has let go of them.
-                        self.stop(d.id, Stop::Remove { delete_files });
-                    } else {
-                        self.store.delete(d.id)?;
-                        if delete_files {
-                            remove_files(&d);
-                        }
-                    }
-                    n += 1;
+                let selected = self.select(&ids)?;
+                let (running, idle): (Vec<_>, Vec<_>) = selected
+                    .iter()
+                    .partition(|d| self.running.contains_key(&d.id));
+                self.store
+                    .delete(&idle.iter().map(|d| d.id).collect::<Vec<_>>())?;
+                for d in running {
+                    // Files are deleted once the download task has let go of them.
+                    self.stop(d.id, Stop::Remove { delete_files });
                 }
-                Response::Count { count: n }
+                if delete_files {
+                    for d in idle {
+                        self.remove_files(d);
+                    }
+                }
+                Response::Count {
+                    count: selected.len(),
+                }
             }
             Request::Clean => Response::Count {
                 count: self.store.delete_state(State::Done)?,
@@ -276,7 +285,8 @@ impl Actor {
         force: bool,
         paused: bool,
     ) -> Result<Response, Error> {
-        let mut ids = Vec::new();
+        let mut accepted = Vec::new();
+        let mut urls = HashSet::new();
         let mut skipped = Vec::new();
         let default_dir = self.store.settings().download_dir.clone();
         for mut item in items {
@@ -300,6 +310,10 @@ impl Actor {
                 skipped.push(skip(format!("already in the list as #{existing}")));
                 continue;
             }
+            if !force && urls.contains(&item.url) {
+                skipped.push(skip("given more than once".into()));
+                continue;
+            }
             let dir = item.dir.clone().unwrap_or_else(|| default_dir.clone());
             if !dir.is_absolute() {
                 skipped.push(skip(format!(
@@ -309,9 +323,11 @@ impl Actor {
                 continue;
             }
             item.file_name = item.file_name.as_deref().map(filename::sanitize);
-            let state = if paused { State::Paused } else { State::Queued };
-            ids.push(self.store.insert(&item, &dir, state)?);
+            urls.insert(item.url.clone());
+            accepted.push((item, dir));
         }
+        let state = if paused { State::Paused } else { State::Queued };
+        let ids = self.store.insert_all(&accepted, state)?;
         Ok(Response::Added { ids, skipped })
     }
 
@@ -391,13 +407,12 @@ impl Actor {
             return;
         }
         for d in self.store.queued(free) {
-            if let Err(e) = self.launch(d) {
-                tracing::error!("could not start a download: {e}");
-            }
+            self.launch(d);
         }
+        self.save();
     }
 
-    fn launch(&mut self, mut d: Download) -> Result<(), Error> {
+    fn launch(&mut self, mut d: Download) {
         let settings = self.store.settings();
         let mut req = EngineRequest::new(d.url.clone(), d.dir.clone());
         req.file_name = d.file_name.clone();
@@ -420,14 +435,23 @@ impl Actor {
 
         d.state = State::Running;
         d.error = None;
-        self.store.update(&d)?;
+        self.store.update(&d);
 
         let (progress_tx, progress_rx) = watch::channel(Progress::default());
         let cancel = CancellationToken::new();
         let (client, tx, token, id) = (self.client.clone(), self.tx.clone(), cancel.clone(), d.id);
         tracing::info!(id, url = %d.url, "starting");
         tokio::spawn(async move {
-            let result = engine::download(&client, &req, &progress_tx, &token).await;
+            // A task of its own: even a bug that makes it panic must be reported, or the
+            // download would stay "running" forever.
+            let task =
+                tokio::spawn(
+                    async move { engine::download(&client, &req, &progress_tx, &token).await },
+                );
+            let result = task.await.unwrap_or_else(|e| {
+                tracing::error!(id, "download task crashed: {e}");
+                Err(std::io::Error::other("internal error, see the log").into())
+            });
             let _ = tx.send(Msg::Finished { id, result }).await;
         });
         self.running.insert(
@@ -440,7 +464,6 @@ impl Actor {
                 stop: None,
             },
         );
-        Ok(())
     }
 
     fn finished(&mut self, id: Id, result: Result<Finished, Error>) {
@@ -460,7 +483,7 @@ impl Actor {
         }
 
         if let Some(Stop::Remove { delete_files }) = run.stop {
-            if let Err(e) = self.store.delete(id) {
+            if let Err(e) = self.store.delete(&[id]) {
                 tracing::error!(id, "could not remove from the list: {e}");
             }
             if delete_files {
@@ -468,7 +491,7 @@ impl Actor {
                 if let Ok(fin) = &result {
                     let _ = std::fs::remove_file(&fin.path);
                 }
-                remove_files(&d);
+                self.remove_files(&d);
             }
             return;
         }
@@ -501,9 +524,8 @@ impl Actor {
                 d.error = Some(e.to_string());
             }
         }
-        if let Err(e) = self.store.update(&d) {
-            tracing::error!(id, "could not save the list: {e}");
-        }
+        self.store.update(&d);
+        self.save();
         self.notify(&d);
     }
 
@@ -535,6 +557,48 @@ impl Actor {
         let _ = events.send(event);
     }
 
+    /// Writes pending changes. If that fails they stay pending and [`Actor::tick`] tries
+    /// again; downloads go on meanwhile.
+    fn save(&mut self) {
+        match self.store.flush() {
+            Ok(()) => self.save_failed = false,
+            Err(e) => {
+                if !self.save_failed {
+                    tracing::error!("could not save the list (will keep trying): {e}");
+                }
+                self.save_failed = true;
+            }
+        }
+    }
+
+    /// Deletes the files of a download that is no longer in the list: the finished file, or
+    /// its partial data. Files that belong to another download are left alone.
+    fn remove_files(&self, d: &Download) {
+        let Some(name) = &d.file_name else { return };
+        let done = d.state == State::Done;
+        let shared = self.store.list().iter().any(|o| {
+            (o.dir == d.dir && o.file_name == d.file_name)
+                && (o.state == State::Done) == done
+                && (done || o.url == d.url)
+        });
+        let path = d.dir.join(name);
+        if shared {
+            tracing::info!("kept {}: another download uses it", path.display());
+            return;
+        }
+        let result = if done {
+            std::fs::remove_file(&path).map(|()| true)
+        } else {
+            engine::delete_partial(&d.dir, name, &d.url)
+        };
+        match result {
+            Ok(true) => tracing::info!("deleted the files of {}", path.display()),
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!("could not delete {}: {e}", path.display()),
+        }
+    }
+
     fn tick(&mut self) {
         for (&id, r) in self.running.iter_mut() {
             let p = r.progress.borrow().clone();
@@ -543,9 +607,7 @@ impl Actor {
                 .update_progress(id, p.file_name.as_deref(), p.downloaded, p.total);
         }
         if self.last_flush.elapsed() >= FLUSH_EVERY {
-            if let Err(e) = self.store.flush() {
-                tracing::error!("could not save the list: {e}");
-            }
+            self.save();
             self.last_flush = Instant::now();
         }
     }
@@ -562,23 +624,4 @@ impl Actor {
 
 fn no_such(id: Id) -> Error {
     Error::Invalid(format!("no download #{id}"))
-}
-
-/// Deletes a download's files: the finished file (if done) and any partial data.
-fn remove_files(d: &Download) {
-    let Some(name) = &d.file_name else { return };
-    let mut paths = vec![
-        filename::part_path(&d.dir, name),
-        filename::control_path(&d.dir, name),
-    ];
-    if d.state == State::Done {
-        paths.push(d.dir.join(name));
-    }
-    for p in paths {
-        match std::fs::remove_file(&p) {
-            Ok(()) => tracing::info!("deleted {}", p.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!("could not delete {}: {e}", p.display()),
-        }
-    }
 }

@@ -11,6 +11,15 @@ pub const CONTROL_SUFFIX: &str = ".part.rget";
 
 const MAX_NAME_BYTES: usize = 240;
 
+/// The text of a header value. Headers should be ASCII, but many servers send names as plain
+/// UTF-8, and older ones as Latin-1.
+pub fn decode_header(value: &[u8]) -> String {
+    match std::str::from_utf8(value) {
+        Ok(s) => s.to_string(),
+        Err(_) => value.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
 /// Extracts the filename from a `Content-Disposition` header value.
 /// `filename*` (RFC 5987, percent-encoded) wins over plain `filename`.
 pub fn from_content_disposition(value: &str) -> Option<String> {
@@ -183,6 +192,12 @@ mod tests {
             "passwd"
         );
         assert_eq!(from_content_disposition("inline"), None);
+    }
+
+    #[test]
+    fn header_text() {
+        assert_eq!(decode_header("zażółć.txt".as_bytes()), "zażółć.txt");
+        assert_eq!(decode_header(b"caf\xe9.txt"), "café.txt");
     }
 
     #[test]

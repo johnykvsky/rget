@@ -108,44 +108,54 @@ impl AddDialog {
                 ui.end_row();
             });
         ui.checkbox(&mut self.paused, "Add paused (start it later)");
-        egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
-            egui::Grid::new("add_adv")
-                .num_columns(2)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Checksum");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.checksum)
-                            .desired_width(360.0)
-                            .hint_text("sha256=… (or sha1=, md5=)"),
-                    );
-                    ui.end_row();
-                    ui.label("Referer");
-                    ui.add(egui::TextEdit::singleline(&mut self.referer).desired_width(360.0));
-                    ui.end_row();
-                    ui.label("User agent");
-                    ui.add(egui::TextEdit::singleline(&mut self.user_agent).desired_width(360.0));
-                    ui.end_row();
-                    ui.label("Cookie");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cookie)
-                            .desired_width(360.0)
-                            .hint_text("name=value; other=value"),
-                    );
-                    ui.end_row();
-                    ui.label("Headers");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.headers)
-                            .desired_width(360.0)
-                            .desired_rows(2)
-                            .hint_text("Name: value (one per line)"),
-                    );
-                    ui.end_row();
-                });
-        });
+        // Enter starts a new line in the headers box; elsewhere it adds the download.
+        let mut in_headers = false;
+        egui::CollapsingHeader::new("Advanced")
+            .default_open(!self.headers.is_empty())
+            .show(ui, |ui| {
+                egui::Grid::new("add_adv")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Checksum");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.checksum)
+                                .desired_width(360.0)
+                                .hint_text("sha256=… (or sha1=, md5=)"),
+                        );
+                        ui.end_row();
+                        ui.label("Referer");
+                        ui.add(egui::TextEdit::singleline(&mut self.referer).desired_width(360.0));
+                        ui.end_row();
+                        ui.label("User agent");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.user_agent).desired_width(360.0),
+                        );
+                        ui.end_row();
+                        ui.label("Cookie");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cookie)
+                                .desired_width(360.0)
+                                .hint_text("name=value; other=value"),
+                        );
+                        ui.end_row();
+                        ui.label("Headers");
+                        in_headers = ui
+                            .add(
+                                egui::TextEdit::multiline(&mut self.headers)
+                                    .id(egui::Id::unique("add_headers"))
+                                    .desired_width(360.0)
+                                    .desired_rows(2)
+                                    .hint_text("Name: value (one per line)"),
+                            )
+                            .has_focus();
+                        ui.end_row();
+                    });
+            });
         error_line(ui, &self.error);
         ui.separator();
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+        let enter =
+            !in_headers && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
         let (ok, cancel) = buttons(ui, "Add", !self.url.trim().is_empty());
         if cancel {
             return Outcome::Close;
@@ -161,7 +171,7 @@ impl AddDialog {
 
     fn build(&self) -> Result<Request, String> {
         let url = self.url.trim().to_string();
-        if urls::extract(&url) != [url.clone()] {
+        if !urls::is_url(&url) {
             return Err("enter one http:// or https:// URL".into());
         }
         let checksum = match self.checksum.trim() {
@@ -571,5 +581,55 @@ impl RemoveDialog {
         } else {
             Outcome::Open
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws the dialog for one frame with the given input.
+    fn frame(ctx: &egui::Context, d: &mut AddDialog, events: Vec<egui::Event>) -> Outcome {
+        let mut out = Outcome::Open;
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| out = d.ui(ui));
+        full.textures_delta.clear(); // nothing is painted here
+        out
+    }
+
+    fn enter() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn enter_adds_the_download() {
+        let ctx = egui::Context::default();
+        let mut d = AddDialog::new("https://a.com/it's.zip".into(), None);
+        frame(&ctx, &mut d, vec![]);
+        assert!(matches!(
+            frame(&ctx, &mut d, vec![enter()]),
+            Outcome::Send(Request::Add { .. })
+        ));
+    }
+
+    #[test]
+    fn enter_in_headers_starts_a_new_line() {
+        let ctx = egui::Context::default();
+        let mut d = AddDialog::new("https://a.com/x".into(), None);
+        d.headers = "A: 1".into();
+        frame(&ctx, &mut d, vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("add_headers")));
+        frame(&ctx, &mut d, vec![]);
+        assert!(matches!(frame(&ctx, &mut d, vec![enter()]), Outcome::Open));
+        assert!(d.headers.contains('\n'), "{:?}", d.headers);
     }
 }

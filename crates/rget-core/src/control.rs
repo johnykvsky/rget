@@ -23,8 +23,12 @@ pub struct Control {
     pub last_modified: Option<String>,
     /// False when the server does not support byte ranges: resuming means starting over.
     pub resumable: bool,
-    /// Byte ranges of the file. M1 uses a single segment; M2 splits it across connections.
+    /// Byte ranges of the file, one per connection that worked on it.
     pub segments: Vec<Segment>,
+    /// The checksum (`ALGO=HEX`) that the complete data did not match, if that happened:
+    /// trying again with the same checksum must download again, not verify the same data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_checksum: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,7 @@ impl Control {
                 end: total,
                 done: 0,
             }],
+            failed_checksum: None,
         }
     }
 

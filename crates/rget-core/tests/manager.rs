@@ -515,3 +515,86 @@ async fn reports_finished_and_failed_downloads() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(rx.try_recv().is_err());
 }
+
+/// Removing a download with its files must not touch those of another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_files_spares_other_downloads() {
+    let srv = serve().await;
+    slow(&srv);
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = start(Store::in_memory());
+    h.call(Request::SetConfig {
+        key: "max-active".into(),
+        value: "1".into(),
+    })
+    .await;
+    let named = |path: &str| {
+        let mut i = item(srv.url(path), dir.path());
+        i.file_name = Some("same.bin".into());
+        i
+    };
+    let ids = add(&h, vec![named("/a.bin"), named("/b.bin")]).await;
+    wait_until(&h, "progress", |l| l[0].downloaded > 0).await;
+    let remove = |id| Request::Remove {
+        ids: Selection::Ids(vec![id]),
+        delete_files: true,
+    };
+    assert_eq!(count(h.call(remove(ids[1])).await), 1);
+    assert!(dir.path().join("same.bin.part").exists());
+    wait_until(&h, "done", all_done).await;
+    assert!(std::fs::read(dir.path().join("same.bin")).unwrap() == srv.expected());
+}
+
+/// While the list cannot be saved (full disk), downloads still run and nothing gets stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn works_while_the_list_cannot_be_saved() {
+    let srv = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let list_file = dir.path().join("state/downloads.json");
+    let dl = dir.path().join("dl");
+    let (h, _) = start(Store::open(&list_file).unwrap());
+    let r = h
+        .call(Request::Add {
+            items: vec![item(srv.url("/x.bin"), &dl)],
+            force: false,
+            paused: true,
+        })
+        .await;
+    assert!(matches!(r, Response::Added { .. }));
+
+    // A folder in place of the temporary file: saving fails.
+    let block = list_file.with_extension("json.tmp");
+    std::fs::create_dir(&block).unwrap();
+    let r = h
+        .call(Request::Resume {
+            ids: Selection::All,
+        })
+        .await;
+    assert!(matches!(r, Response::Error { .. }), "says so: {r:?}");
+    wait_until(&h, "done", all_done).await;
+
+    std::fs::remove_dir(&block).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while Store::open(&list_file).unwrap().list()[0].state != State::Done {
+        assert!(tokio::time::Instant::now() < deadline, "never saved");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skips_urls_given_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = start(Store::in_memory());
+    let one = item("http://127.0.0.1:1/x".into(), dir.path());
+    let r = h
+        .call(Request::Add {
+            items: vec![one.clone(), one],
+            force: false,
+            paused: true,
+        })
+        .await;
+    let Response::Added { ids, skipped } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!((ids.len(), skipped.len()), (1, 1));
+}

@@ -235,7 +235,15 @@ fn parse_selection(s: &str, n: usize) -> Result<Vec<usize>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_selection;
+    use super::{is_secret_header, parse_selection};
+
+    #[test]
+    fn secret_headers() {
+        for h in ["Authorization", "X-Api-Key", "Private-Token", "Cookie"] {
+            assert!(is_secret_header(h), "{h}");
+        }
+        assert!(!is_secret_header("Accept-Language"));
+    }
 
     #[test]
     fn selections() {
@@ -397,6 +405,7 @@ pub async fn info(id: Id, json: bool) -> anyhow::Result<()> {
         rows.push(("cookie", "(set)".into()));
     }
     for (k, v) in &d.options.headers {
+        let v = if is_secret_header(k) { "(set)" } else { v };
         rows.push(("header", format!("{k}: {v}")));
     }
     rows.push(("added", time(d.added_at)));
@@ -407,6 +416,14 @@ pub async fn info(id: Id, json: bool) -> anyhow::Result<()> {
         println!("{k:>15}  {v}");
     }
     Ok(())
+}
+
+/// Headers that log you in: not for the screen (`--json` has them).
+fn is_secret_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["auth", "cookie", "token", "secret", "key", "password"]
+        .iter()
+        .any(|s| name.contains(s))
 }
 
 fn time(unix: i64) -> String {

@@ -3,6 +3,7 @@ name = "rget"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
@@ -16,7 +17,7 @@ egui_extras = "0.38.1"
 futures-util = "0.3.34"
 httpdate = "1.0.4"
 ksni = "0.3.9"
-rget-core = { version = "0.0.2", path = "../rget-core" }
+rget-core = { version = "0.0.3", path = "../rget-core" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "process"] }
