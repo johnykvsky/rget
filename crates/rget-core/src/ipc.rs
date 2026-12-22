@@ -134,11 +134,16 @@ pub async fn read_msg<R: AsyncRead + Unpin, T: DeserializeOwned>(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// Answers clients until `stop` is cancelled.
+/// How long to wait for the last answers to be sent when stopping.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Answers clients until `stop` is cancelled, then sends the answers still due.
 pub async fn serve(listener: UnixListener, handle: Handle, stop: CancellationToken) {
+    let mut clients = tokio::task::JoinSet::new();
     loop {
         let stream = tokio::select! {
-            _ = stop.cancelled() => return,
+            _ = stop.cancelled() => break,
+            Some(_) = clients.join_next() => continue,
             r = listener.accept() => match r {
                 Ok((s, _)) => s,
                 Err(e) => {
@@ -148,18 +153,31 @@ pub async fn serve(listener: UnixListener, handle: Handle, stop: CancellationTok
                 }
             },
         };
-        let handle = handle.clone();
-        tokio::spawn(async move {
-            if let Err(e) = serve_client(stream, handle).await {
+        let (handle, stop) = (handle.clone(), stop.clone());
+        clients.spawn(async move {
+            if let Err(e) = serve_client(stream, handle, stop).await {
                 tracing::debug!("client connection ended: {e}");
             }
         });
     }
+    // Else the process could end before `rget shutdown` gets its answer.
+    let _ = tokio::time::timeout(DRAIN, async {
+        while clients.join_next().await.is_some() {}
+    })
+    .await;
 }
 
-async fn serve_client(mut stream: UnixStream, handle: Handle) -> std::io::Result<()> {
+async fn serve_client(
+    mut stream: UnixStream,
+    handle: Handle,
+    stop: CancellationToken,
+) -> std::io::Result<()> {
     loop {
-        let resp = match read_msg::<_, Request>(&mut stream).await {
+        let req = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            r = read_msg::<_, Request>(&mut stream) => r,
+        };
+        let resp = match req {
             Ok(None) => return Ok(()),
             Ok(Some(req)) => handle.call(req).await,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Response::Error {

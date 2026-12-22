@@ -146,7 +146,11 @@ struct Running {
 #[derive(Debug, Clone, Copy)]
 enum Stop {
     Pause,
-    Remove { delete_files: bool },
+    /// Resumed while still stopping for a pause: back to the queue once stopped.
+    Requeue,
+    Remove {
+        delete_files: bool,
+    },
     Shutdown,
 }
 
@@ -233,7 +237,13 @@ impl Actor {
             Request::Resume { ids } => {
                 let mut n = 0;
                 for mut d in self.select(&ids)? {
-                    if matches!(d.state, State::Paused | State::Failed) {
+                    if let Some(r) = self.running.get_mut(&d.id) {
+                        // Shown as paused, but its task has not stopped yet.
+                        if matches!(r.stop, Some(Stop::Pause)) {
+                            r.stop = Some(Stop::Requeue);
+                            n += 1;
+                        }
+                    } else if matches!(d.state, State::Paused | State::Failed) {
                         d.state = State::Queued;
                         d.error = None;
                         self.store.update(&d);
@@ -363,7 +373,7 @@ impl Actor {
         let Some(r) = self.running.get_mut(&id) else {
             return false;
         };
-        let first = r.stop.is_none();
+        let first = matches!(r.stop, None | Some(Stop::Requeue));
         // A removal overrides a pause in progress.
         if first || matches!(why, Stop::Remove { .. } | Stop::Shutdown) {
             r.stop = Some(why);
@@ -392,6 +402,7 @@ impl Actor {
             };
             match r.stop {
                 Some(Stop::Pause) => d.state = State::Paused,
+                Some(Stop::Requeue) => d.state = State::Queued,
                 Some(Stop::Shutdown) => d.note = Some("stopping".into()),
                 _ => {}
             }

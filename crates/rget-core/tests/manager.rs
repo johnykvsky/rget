@@ -657,3 +657,88 @@ async fn a_removal_that_cannot_be_saved_leaves_it_paused() {
     assert_eq!(count(r), 1);
     wait_until(&h, "done", all_done).await;
 }
+
+/// A paused download is listed as paused at once, while its task is still stopping. Pause and
+/// Resume must count in that moment too: the last one wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_right_after_pause_is_not_lost() {
+    let srv = serve().await;
+    slow(&srv);
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = start(Store::in_memory());
+    add(&h, vec![item(srv.url("/x.bin"), dir.path())]).await;
+    let pause = || Request::Pause {
+        ids: Selection::All,
+    };
+    let resume = || Request::Resume {
+        ids: Selection::All,
+    };
+
+    wait_until(&h, "progress", |l| l[0].downloaded > 0).await;
+    assert_eq!(count(h.call(pause()).await), 1);
+    assert_eq!(count(h.call(resume()).await), 1, "resumed");
+    assert_ne!(state_of(&list(&h).await, 1), State::Paused);
+    assert_eq!(count(h.call(pause()).await), 1, "paused again");
+    wait_until(&h, "stopped", |l| l[0].connections == 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state_of(&list(&h).await, 1), State::Paused, "stays paused");
+
+    assert_eq!(count(h.call(resume()).await), 1);
+    wait_until(&h, "running", |l| {
+        l[0].state == State::Running && l[0].connections > 0
+    })
+    .await;
+    assert_eq!(count(h.call(pause()).await), 1);
+    assert_eq!(count(h.call(resume()).await), 1);
+    wait_until(&h, "done", all_done).await;
+    assert!(std::fs::read(dir.path().join("x.bin")).unwrap() == srv.expected());
+}
+
+/// The daemon exits right after shutting down: answers still being sent must arrive whole.
+#[test]
+fn stopping_sends_the_answers_still_due() {
+    use rget_core::ipc::{read_msg, write_msg};
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("rget.sock");
+    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    // The daemon's own runtime is dropped at the end, like when the process exits.
+    let (client_rt, daemon_rt) = (runtime(), runtime());
+    let mut answer = None;
+    daemon_rt.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let (h, manager) = start(Store::in_memory());
+        // A list of over 1 MB: more than the socket holds, so sending waits for the client.
+        let long = "x".repeat(4096);
+        let items = (0..300)
+            .map(|i| item(format!("http://127.0.0.1:1/{i}/{long}"), dir.path()))
+            .collect();
+        h.call(Request::Add {
+            items,
+            force: false,
+            paused: true,
+        })
+        .await;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(rget_core::ipc::serve(listener, h.clone(), stop.clone()));
+
+        let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        write_msg(&mut stream, &Request::List).await.unwrap();
+        stream.readable().await.unwrap(); // the answer is on its way
+        let stream = stream.into_std().unwrap();
+        answer = Some(client_rt.spawn(async move {
+            let mut stream = tokio::net::UnixStream::from_std(stream).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            read_msg::<_, Response>(&mut stream).await
+        }));
+
+        assert!(matches!(h.call(Request::Shutdown).await, Response::Ok));
+        manager.await.unwrap();
+        stop.cancel();
+        server.await.unwrap();
+    });
+    daemon_rt.shutdown_background();
+    match client_rt.block_on(answer.unwrap()).unwrap() {
+        Ok(Some(Response::List { downloads })) => assert_eq!(downloads.len(), 300),
+        r => panic!("cut off: {:?}", r.map(|_| ())),
+    }
+}
