@@ -1,6 +1,6 @@
 use std::fmt;
-use std::io::Read;
-use std::path::Path;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::str::FromStr;
 
 use md5::Md5;
@@ -77,9 +77,10 @@ impl fmt::Display for Checksum {
     }
 }
 
-/// Hex digest of a file with one algorithm.
-pub fn hash_file(path: &Path, algo: Algo) -> std::io::Result<String> {
-    fn digest<D: Digest>(mut file: std::fs::File) -> std::io::Result<String> {
+/// Hex digest of a whole file with one algorithm. Takes an open file, not a path: on SMB shares
+/// a locked file can only be read through the handle that holds the lock.
+pub fn hash_file(mut file: &File, algo: Algo) -> std::io::Result<String> {
+    fn digest<D: Digest>(mut file: &File) -> std::io::Result<String> {
         let mut h = D::new();
         let mut buf = vec![0u8; 1 << 20];
         loop {
@@ -90,7 +91,7 @@ pub fn hash_file(path: &Path, algo: Algo) -> std::io::Result<String> {
             h.update(&buf[..n]);
         }
     }
-    let file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(0))?;
     match algo {
         Algo::Sha256 => digest::<Sha256>(file),
         Algo::Sha1 => digest::<Sha1>(file),
@@ -128,16 +129,27 @@ mod tests {
     fn hash_empty_file() {
         let f = tempfile::NamedTempFile::new().unwrap();
         assert_eq!(
-            hash_file(f.path(), Algo::Sha256).unwrap(),
+            hash_file(f.as_file(), Algo::Sha256).unwrap(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            hash_file(f.path(), Algo::Sha1).unwrap(),
+            hash_file(f.as_file(), Algo::Sha1).unwrap(),
             "da39a3ee5e6b4b0d3255bfef95601890afd80709"
         );
         assert_eq!(
-            hash_file(f.path(), Algo::Md5).unwrap(),
+            hash_file(f.as_file(), Algo::Md5).unwrap(),
             "d41d8cd98f00b204e9800998ecf8427e"
+        );
+    }
+
+    #[test]
+    fn hashes_from_the_start_wherever_the_file_is() {
+        use std::io::Write;
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(b"abc").unwrap(); // leaves the position at the end
+        assert_eq!(
+            hash_file(&f, Algo::Md5).unwrap(),
+            "900150983cd24fb0d6963f7d28e17f72"
         );
     }
 }

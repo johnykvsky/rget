@@ -316,17 +316,40 @@ fn allocate(file: &File, size: u64) -> std::io::Result<()> {
     }
 }
 
-/// Deletes the partial data saved under `name`, if it belongs to `url` and is not in use.
-pub(crate) fn delete_partial(dir: &Path, name: &str, url: &str) -> std::io::Result<bool> {
+/// What [`delete_partial`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PartialFiles {
+    Deleted,
+    /// There were none.
+    Missing,
+    /// Left alone, and why.
+    Kept(&'static str),
+}
+
+/// Deletes the partial data saved under `name`, unless it belongs to another URL or is in use.
+pub(crate) fn delete_partial(dir: &Path, name: &str, url: &str) -> std::io::Result<PartialFiles> {
     let part = filename::part_path(dir, name);
     let ctrl_path = filename::control_path(dir, name);
-    if Control::load(&ctrl_path)?.is_none_or(|c| c.url != url) {
-        return Ok(false);
+    match Control::load(&ctrl_path)? {
+        Some(c) if c.url != url => {
+            return Ok(PartialFiles::Kept("it belongs to another download"));
+        }
+        Some(_) => {}
+        // An unreadable control file: nobody can resume this data, so it can go.
+        None if ctrl_path.exists() => {}
+        // Other programs use the name `.part` too.
+        None if part.exists() => {
+            return Ok(PartialFiles::Kept(
+                "its control file is missing, so it may not be ours",
+            ));
+        }
+        None => return Ok(PartialFiles::Missing),
     }
-    match File::open(&part) {
+    // Open for writing: NFS refuses to lock a file that is only open for reading.
+    match OpenOptions::new().read(true).write(true).open(&part) {
         Ok(file) => {
             if !try_lock(&file) || !is_same_file(&file, &part) {
-                return Ok(false);
+                return Ok(PartialFiles::Kept("it is in use"));
             }
             std::fs::remove_file(&part)?;
         }
@@ -334,7 +357,7 @@ pub(crate) fn delete_partial(dir: &Path, name: &str, url: &str) -> std::io::Resu
         Err(e) => return Err(e),
     }
     std::fs::remove_file(&ctrl_path)?;
-    Ok(true)
+    Ok(PartialFiles::Deleted)
 }
 
 impl Active {
@@ -644,10 +667,10 @@ struct Shared {
     owned: Vec<bool>,
     received: u64,
     min_segment: u64,
-    /// New connections still waiting for their first response. While one is pending no
-    /// further connection is opened, so we ramp up gradually and find a server's limit
-    /// without a burst of refused requests.
-    pending: usize,
+    /// The new connection still waiting for its first response. Until that is accepted, or
+    /// the coordinator has dealt with the failure, no further connection is opened. So we
+    /// ramp up gradually and find a server's limit without a burst of refused requests.
+    pending: Option<tokio::task::Id>,
     /// Immediate reconnects made by workers since the coordinator last looked, and the
     /// error behind the latest one (for the progress report).
     reconnects: u32,
@@ -664,7 +687,7 @@ impl Shared {
             owned,
             received: 0,
             min_segment: min_segment.max(1),
-            pending: 0,
+            pending: None,
             reconnects: 0,
             reconnect_error: None,
         }
@@ -786,7 +809,10 @@ async fn transfer(
 
     let mut failures = 0u32;
     let mut received_at_failure = 0u64;
+    // The server answered 403 to a connection while others were working: its connection limit.
     let mut limited = false;
+    // Bytes received when a connection was last refused with no other one working.
+    let mut refused_alone_at = None;
     let mut retry_at = Instant::now();
     let mut last_save = Instant::now();
     let mut tick = tokio::time::interval(TICK);
@@ -795,11 +821,12 @@ async fn transfer(
         // Open one more connection, unless another new one is still waiting for its response.
         if resumable && Instant::now() >= retry_at && workers.len() < target {
             let mut sh = lock(&shared);
-            if sh.pending == 0
+            if sh.pending.is_none()
                 && let Some(seg) = sh.pick(true)
             {
-                sh.pending += 1;
-                workers.spawn(worker(ctx.clone(), seg, None, true, workers_cancel.clone()));
+                let task =
+                    workers.spawn(worker(ctx.clone(), seg, None, true, workers_cancel.clone()));
+                sh.pending = Some(task.id());
             }
         }
         if workers.is_empty() {
@@ -828,19 +855,32 @@ async fn transfer(
         });
 
         tokio::select! {
-            Some(joined) = workers.join_next(), if !workers.is_empty() => {
-                match joined.expect("download worker panicked") {
+            Some(joined) = workers.join_next_with_id(), if !workers.is_empty() => {
+                let (id, ended) = joined.expect("download worker panicked");
+                lock(&shared).pending.take_if(|p| *p == id);
+                match ended {
                     Ok(()) | Err(WorkerError::Cancelled) => {}
                     Err(err @ (WorkerError::Retry(_) | WorkerError::Refused(_))) if resumable => {
                         let refused = matches!(err, WorkerError::Refused(_));
                         let (WorkerError::Retry(e) | WorkerError::Refused(e)) = err else { unreachable!() };
-                        // A 403 or the like is final, unless it is how the server says
-                        // "too many connections": then others are (or were) working.
-                        limited |= refused && !workers.is_empty();
-                        if matches!(e, Error::Http(_)) && !limited {
+                        let received = lock(&shared).received;
+                        let is_final = match e {
+                            // Maybe how the server says "too many connections".
+                            Error::Http(403) if !workers.is_empty() => {
+                                limited = true;
+                                false
+                            }
+                            // It may not have noticed yet that the others are gone: try once
+                            // more. Refused again without any data between: no access (any more).
+                            Error::Http(403) if limited => {
+                                refused_alone_at.replace(received) == Some(received)
+                            }
+                            Error::Http(_) => true,
+                            _ => false,
+                        };
+                        if is_final {
                             break Err(WorkerError::Fatal(e));
                         }
-                        let received = lock(&shared).received;
                         if received > received_at_failure {
                             failures = 0;
                         }
@@ -983,7 +1023,7 @@ struct Ctx {
 }
 
 /// Downloads segment `seg` (using `first` if given), then keeps taking more work until none is left.
-/// `pending`: this is a new connection counted in `Shared::pending` until its first response.
+/// `pending`: this is the new connection in `Shared::pending`, until its first good response.
 async fn worker(
     ctx: Arc<Ctx>,
     mut seg: usize,
@@ -1071,11 +1111,7 @@ impl Ctx {
             rb = rb.header(header::IF_RANGE, v);
         }
         rb = rb.headers(request_headers(&self.req)?);
-        let resp = send(rb, self.req.stall_timeout, cancel).await;
-        if pending {
-            lock(&self.shared).pending -= 1;
-        }
-        let resp = resp?;
+        let resp = send(rb, self.req.stall_timeout, cancel).await?;
         tracing::debug!(
             segment = seg,
             from = pos,
@@ -1097,7 +1133,12 @@ impl Ctx {
             StatusCode::PARTIAL_CONTENT => match parse_content_range(headers) {
                 // Some servers ignore If-Range and send a piece of the new file.
                 Some((_, t)) if !self.is_same_version(headers) => Err(changed(t, true)),
-                Some((start, t)) if start == pos && t == total => Ok(resp),
+                Some((start, t)) if start == pos && t == total => {
+                    if pending {
+                        lock(&self.shared).pending = None;
+                    }
+                    Ok(resp)
+                }
                 Some((_, t)) if t != total => Err(changed(t, true)),
                 _ => Err(WorkerError::Retry(Error::BadResponse(format!(
                     "unexpected Content-Range for bytes from {pos}"
@@ -1220,11 +1261,10 @@ async fn finish(
     let part = filename::part_path(&s.dir, &s.name);
     let file = s.file.clone();
     let algo = req.checksum.as_ref().map(|c| c.algo);
-    let hash_path = part.clone();
     let actual = tokio::task::spawn_blocking(move || {
         file.set_len(size)?;
         file.sync_all()?;
-        algo.map(|a| checksum::hash_file(&hash_path, a)).transpose()
+        algo.map(|a| checksum::hash_file(&file, a)).transpose()
     })
     .await
     .expect("hash task panicked")?;
@@ -1502,5 +1542,40 @@ mod tests {
         sh.ctrl.segments[0].done = 500;
         sh.ctrl.segments[1].done = 500;
         assert!(sh.is_complete());
+    }
+
+    #[test]
+    fn deleting_partial_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (part, ctrl) = (
+            filename::part_path(dir, "f"),
+            filename::control_path(dir, "f"),
+        );
+        let delete = || delete_partial(dir, "f", "http://x/f").unwrap();
+        let control = |url: &str| Control::new(url, Some(1), None, None, true).save(&ctrl);
+
+        assert_eq!(delete(), PartialFiles::Missing);
+
+        // Without a control file it could be e.g. a browser's.
+        std::fs::write(&part, "a").unwrap();
+        assert!(matches!(delete(), PartialFiles::Kept(_)));
+        control("http://x/other").unwrap();
+        assert!(matches!(delete(), PartialFiles::Kept(_)));
+
+        control("http://x/f").unwrap();
+        let user = File::open(&part).unwrap();
+        user.try_lock().unwrap();
+        assert!(matches!(delete(), PartialFiles::Kept(_)));
+        assert!(part.exists() && ctrl.exists());
+        drop(user);
+        assert_eq!(delete(), PartialFiles::Deleted);
+        assert!(!part.exists() && !ctrl.exists());
+
+        // A broken control file: useless to everyone.
+        std::fs::write(&part, "a").unwrap();
+        std::fs::write(&ctrl, "{ not json").unwrap();
+        assert_eq!(delete(), PartialFiles::Deleted);
+        assert!(!part.exists() && !ctrl.exists());
     }
 }

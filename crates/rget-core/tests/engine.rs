@@ -728,3 +728,41 @@ async fn reserves_disk_space_at_the_start() {
         meta.blocks()
     );
 }
+
+/// The link stops working while several connections are busy.
+async fn link_dies_midway(status: u16) -> usize {
+    let srv = serve().await;
+    big_slow_server(&srv);
+    srv.set(|c| c.chunk_delay = Duration::from_millis(5));
+    let dir = tempfile::tempdir().unwrap();
+    let req = multi_request(srv.url("/big.bin"), dir.path(), 4);
+    let server = srv.clone();
+    let breaker = tokio::spawn(async move {
+        while server.peak() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        server.set(|c| {
+            c.fail_status = status;
+            c.fail_count = usize::MAX;
+        });
+        server.log().len()
+    });
+    let (res, _) = run(&req).await;
+    assert!(matches!(res, Err(Error::Http(s)) if s == status), "{res:?}");
+    srv.log().len() - breaker.await.unwrap()
+}
+
+#[tokio::test]
+async fn gone_midway_is_fatal_at_once() {
+    for status in [404, 410] {
+        let extra = link_dies_midway(status).await;
+        assert!(extra <= 4, "{status}: {extra} more requests");
+    }
+}
+
+#[tokio::test]
+async fn forbidden_midway_is_not_retried_for_long() {
+    // Each of the 4 connections may be refused once, then a lone one twice.
+    let extra = link_dies_midway(403).await;
+    assert!(extra <= 7, "{extra} more requests");
+}

@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{self, Finished, Progress, Request as EngineRequest};
+use crate::engine::{self, Finished, PartialFiles, Progress, Request as EngineRequest};
 use crate::error::Error;
 use crate::ipc::{PROTOCOL, Request, Response, Selection, Skipped};
 use crate::model::{Download, Id, Speed, State, now_unix};
@@ -406,7 +406,11 @@ impl Actor {
         if free == 0 {
             return;
         }
-        for d in self.store.queued(free) {
+        let queued = self.store.queued(free);
+        if queued.is_empty() {
+            return; // nothing to save either: progress is saved by tick()
+        }
+        for d in queued {
             self.launch(d);
         }
         self.save();
@@ -483,17 +487,20 @@ impl Actor {
         }
 
         if let Some(Stop::Remove { delete_files }) = run.stop {
-            if let Err(e) = self.store.delete(&[id]) {
-                tracing::error!(id, "could not remove from the list: {e}");
-            }
-            if delete_files {
-                // It may have completed just as it was removed.
-                if let Ok(fin) = &result {
-                    let _ = std::fs::remove_file(&fin.path);
+            match self.store.delete(&[id]) {
+                Ok(()) => {
+                    if delete_files {
+                        // It may have completed just as it was removed.
+                        if let Ok(fin) = &result {
+                            let _ = std::fs::remove_file(&fin.path);
+                        }
+                        self.remove_files(&d);
+                    }
+                    return;
                 }
-                self.remove_files(&d);
+                // It stays in the list, with its files: record below how it ended.
+                Err(e) => tracing::error!(id, "could not remove from the list: {e}"),
             }
-            return;
         }
 
         match result {
@@ -513,7 +520,8 @@ impl Actor {
             }
             Err(Error::Cancelled) => {
                 d.state = match run.stop {
-                    Some(Stop::Pause) => State::Paused,
+                    // (A removal gets here only if the list could not be saved.)
+                    Some(Stop::Pause | Stop::Remove { .. }) => State::Paused,
                     // Daemon stopping: back to the queue, so it continues next time.
                     _ => State::Queued,
                 };
@@ -587,13 +595,16 @@ impl Actor {
             return;
         }
         let result = if done {
-            std::fs::remove_file(&path).map(|()| true)
+            std::fs::remove_file(&path).map(|()| PartialFiles::Deleted)
         } else {
             engine::delete_partial(&d.dir, name, &d.url)
         };
         match result {
-            Ok(true) => tracing::info!("deleted the files of {}", path.display()),
-            Ok(false) => {}
+            Ok(PartialFiles::Deleted) => tracing::info!("deleted the files of {}", path.display()),
+            Ok(PartialFiles::Missing) => {}
+            Ok(PartialFiles::Kept(why)) => {
+                tracing::warn!("kept the partial data of {}: {why}", path.display());
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!("could not delete {}: {e}", path.display()),
         }

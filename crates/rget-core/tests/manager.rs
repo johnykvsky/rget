@@ -598,3 +598,62 @@ async fn skips_urls_given_twice() {
     };
     assert_eq!((ids.len(), skipped.len()), (1, 1));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn progress_alone_does_not_save_the_list_all_the_time() {
+    use std::os::unix::fs::MetadataExt;
+    let srv = serve().await;
+    slow(&srv);
+    srv.set(|c| c.chunk_delay = Duration::from_millis(50));
+    let dir = tempfile::tempdir().unwrap();
+    let list_file = dir.path().join("state/downloads.json");
+    let (h, _) = start(Store::open(&list_file).unwrap());
+    add(&h, vec![item(srv.url("/x.bin"), &dir.path().join("dl"))]).await;
+    wait_until(&h, "running", |l| l[0].downloaded > 0).await;
+
+    let stamp = || {
+        let m = std::fs::metadata(&list_file).unwrap();
+        (m.ino(), m.mtime(), m.mtime_nsec())
+    };
+    let (mut last, mut saves) = (stamp(), 0);
+    for _ in 0..125 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = stamp();
+        saves += usize::from(now != last);
+        last = now;
+    }
+    assert_eq!(state_of(&list(&h).await, 1), State::Running);
+    assert!(saves <= 1, "{saves} saves in 2.5 s");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_that_cannot_be_saved_leaves_it_paused() {
+    let srv = serve().await;
+    slow(&srv);
+    let dir = tempfile::tempdir().unwrap();
+    let list_file = dir.path().join("state/downloads.json");
+    let (h, _) = start(Store::open(&list_file).unwrap());
+    add(&h, vec![item(srv.url("/x.bin"), &dir.path().join("dl"))]).await;
+    wait_until(&h, "running", |l| l[0].downloaded > 0).await;
+
+    let block = list_file.with_extension("json.tmp");
+    std::fs::create_dir(&block).unwrap();
+    h.call(Request::Remove {
+        ids: Selection::All,
+        delete_files: true,
+    })
+    .await;
+    wait_until(&h, "paused", |l| {
+        l.first().is_some_and(|d| d.state == State::Paused)
+    })
+    .await;
+    std::fs::remove_dir(&block).unwrap();
+
+    let r = h
+        .call(Request::Resume {
+            ids: Selection::All,
+        })
+        .await;
+    assert_eq!(count(r), 1);
+    wait_until(&h, "done", all_done).await;
+}
