@@ -9,10 +9,6 @@ connections, crashes and reboots without losing or corrupting data, and resumes 
 stopped. It is inspired by [uGet](https://ugetdm.com/), but deliberately smaller: it does one
 job and tries to do it very well.
 
-> **Status: early development.** Everything planned for the first version works: the download
-> engine, the background service with its queue, the command line, batch add, desktop
-> notifications, the window and the tray icon. Expect rough edges — see [Roadmap](#roadmap).
-
 ## Features
 
 **Available now**
