@@ -400,16 +400,17 @@ async fn dropped_working_connections_reconnect_without_waiting() {
     });
     let dir = tempfile::tempdir().unwrap();
     let mut req = multi_request(srv.url("/big.bin"), dir.path(), 4);
-    // A long wait: any drop that waited would show in the time taken.
-    req.retry.base_delay = Duration::from_secs(3);
-    req.retry.max_delay = Duration::from_secs(3);
+    // A very long wait: any drop that waited would show in the time taken, and a busy machine
+    // is not mistaken for one.
+    req.retry.base_delay = Duration::from_secs(60);
+    req.retry.max_delay = Duration::from_secs(60);
     let started = std::time::Instant::now();
     let (res, p) = run(&req).await;
     let took = started.elapsed();
     assert!(std::fs::read(res.unwrap().path).unwrap() == srv.expected());
     assert!(p.retries >= 10, "expected many drops, got {}", p.retries);
     assert!(
-        took < Duration::from_secs(3),
+        took < Duration::from_secs(30),
         "{} drops took {took:?}: something waited",
         p.retries
     );

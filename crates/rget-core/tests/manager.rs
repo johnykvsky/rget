@@ -150,6 +150,8 @@ async fn respects_max_active() {
 async fn pause_and_resume() {
     let srv = serve().await;
     slow(&srv);
+    // Slower still, so that it cannot finish before it is stopped, even on a busy machine.
+    srv.set(|c| c.chunk_delay = Duration::from_millis(50));
     let dir = tempfile::tempdir().unwrap();
     let (h, _) = start(Store::in_memory());
     let id = add(&h, vec![item(srv.url("/p.bin"), dir.path())]).await[0];
@@ -173,6 +175,7 @@ async fn pause_and_resume() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(state_of(&list(&h).await, id), State::Paused, "stays paused");
 
+    srv.set(|c| c.chunk_delay = Duration::from_millis(2));
     let before = srv.log().len();
     assert_eq!(
         count(
@@ -360,6 +363,8 @@ async fn clean_removes_only_finished() {
 async fn continues_after_restart() {
     let srv = serve().await;
     slow(&srv);
+    // Slower still, so that it cannot finish before it is stopped, even on a busy machine.
+    srv.set(|c| c.chunk_delay = Duration::from_millis(50));
     let dir = tempfile::tempdir().unwrap();
     let list_file = dir.path().join("state/downloads.json");
     let dl = dir.path().join("dl");
@@ -381,6 +386,7 @@ async fn continues_after_restart() {
     );
     assert_eq!(stored[0].file_name.as_deref(), Some("big.iso"));
 
+    srv.set(|c| c.chunk_delay = Duration::from_millis(2));
     let before = srv.log().len();
     let (h, _) = start(Store::open(&list_file).unwrap());
     wait_until(&h, "done", all_done).await;
