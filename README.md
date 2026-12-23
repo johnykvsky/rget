@@ -2,6 +2,14 @@
 
 **A simple, reliable download manager for Linux, written in Rust.**
 
+[![CI](https://github.com/johnykvsky/rget/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/rget/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey)
+![GUI: egui](https://img.shields.io/badge/GUI-egui-blue)
+
+---
+
 ![Screenshot](rget.jpg)
 
 rget downloads files over HTTP and HTTPS using several connections at once, survives dropped
