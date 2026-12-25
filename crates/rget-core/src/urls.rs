@@ -1,5 +1,7 @@
 //! Finding URLs in free text: clipboard contents, text files, web page snippets.
 
+use std::collections::HashSet;
+
 /// All `http://` and `https://` URLs in `text`, in order of appearance, without duplicates.
 ///
 /// Handles URLs inside quotes, angle brackets, Markdown links and sentences: trailing
@@ -7,6 +9,7 @@
 /// Lines starting with `#` are comments and are skipped.
 pub fn extract(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
         let mut rest = line;
         while let Some(start) = find_scheme(rest) {
@@ -15,7 +18,7 @@ pub fn extract(text: &str) -> Vec<String> {
                 .find(|c: char| c.is_whitespace() || "\"'<>`{}|\\^".contains(c))
                 .unwrap_or(tail.len());
             let url = trim_end(&tail[..end]);
-            if is_plausible(url) && !found.iter().any(|f| f == url) {
+            if is_plausible(url) && seen.insert(url) {
                 found.push(url.to_string());
             }
             rest = &tail[end.max(1)..];
@@ -41,30 +44,33 @@ pub fn is_url(s: &str) -> bool {
 }
 
 fn find_scheme(s: &str) -> Option<usize> {
-    let lower = s.to_ascii_lowercase();
-    [lower.find("https://"), lower.find("http://")]
-        .into_iter()
-        .flatten()
-        .min()
+    // Only looks as far as the next link: a whole web page can be one line.
+    s.char_indices().map(|(i, _)| i).find(|&i| {
+        let starts_with = |scheme: &str| {
+            let start = s.as_bytes().get(i..i + scheme.len());
+            start.is_some_and(|start| start.eq_ignore_ascii_case(scheme.as_bytes()))
+        };
+        starts_with("http://") || starts_with("https://")
+    })
 }
 
 /// Drops sentence punctuation and unbalanced closing brackets from the end.
-fn trim_end(mut url: &str) -> &str {
-    loop {
-        let Some(last) = url.chars().last() else {
-            return url;
+fn trim_end(url: &str) -> &str {
+    let count = |c| url.matches(c).count();
+    // More closing than opening ones.
+    let mut round = count(')').saturating_sub(count('('));
+    let mut square = count(']').saturating_sub(count('['));
+    url.trim_end_matches(|c| {
+        let unbalanced = match c {
+            '.' | ',' | ';' | ':' | '!' | '?' | '*' => return true,
+            ')' => &mut round,
+            ']' => &mut square,
+            _ => return false,
         };
-        let drop = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '*' => true,
-            ')' => url.matches(')').count() > url.matches('(').count(),
-            ']' => url.matches(']').count() > url.matches('[').count(),
-            _ => false,
-        };
-        if !drop {
-            return url;
-        }
-        url = &url[..url.len() - last.len_utf8()];
-    }
+        let drop = *unbalanced > 0;
+        *unbalanced = unbalanced.saturating_sub(1);
+        drop
+    })
 }
 
 fn is_plausible(url: &str) -> bool {
@@ -109,6 +115,28 @@ mod tests {
                 "https://c.com/"
             ]
         );
+    }
+
+    #[test]
+    fn brackets_at_the_end() {
+        for (text, url) in [
+            ("https://a.com/x_(y)).", "https://a.com/x_(y)"),
+            ("https://a.com/x_(y)", "https://a.com/x_(y)"),
+            ("https://a.com/x]),", "https://a.com/x"),
+            ("żółć https://a.com/ż)", "https://a.com/ż"),
+        ] {
+            assert_eq!(extract(text), [url]);
+        }
+    }
+
+    #[test]
+    fn a_web_page_in_one_line_is_fast() {
+        let link = |i| format!("<a href=\"https://example.com/{i}.iso\">file number {i}</a> ");
+        let page: String = (0..50_000).map(link).collect();
+        let start = std::time::Instant::now();
+        assert_eq!(extract(&page).len(), 50_000);
+        // Takes a second or less; it was minutes when the time grew with the square.
+        assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
     }
 
     #[test]

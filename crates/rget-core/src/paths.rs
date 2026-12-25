@@ -33,7 +33,13 @@ pub fn runtime_dir() -> PathBuf {
             let uid = std::fs::metadata("/proc/self")
                 .map(|m| m.uid())
                 .unwrap_or(0);
-            PathBuf::from(format!("/tmp/rget-{uid}"))
+            // Not set by e.g. cron, but the running service is there.
+            let session = PathBuf::from(format!("/run/user/{uid}"));
+            if std::fs::metadata(&session).is_ok_and(|m| m.uid() == uid) {
+                session.join("rget")
+            } else {
+                PathBuf::from(format!("/tmp/rget-{uid}"))
+            }
         })
 }
 
@@ -43,6 +49,12 @@ pub fn socket_path() -> PathBuf {
 
 pub fn lock_path() -> PathBuf {
     runtime_dir().join("rget.lock")
+}
+
+/// Held while the list is in use. Next to the list: two services with different runtime
+/// folders must not both write it.
+pub fn list_lock_path() -> PathBuf {
+    data_dir().join("downloads.lock")
 }
 
 pub fn list_path() -> PathBuf {

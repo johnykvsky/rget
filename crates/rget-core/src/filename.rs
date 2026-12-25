@@ -70,13 +70,7 @@ pub fn sanitize(name: &str) -> String {
         out.remove(0);
     }
     if out.len() > MAX_NAME_BYTES {
-        let (stem, ext) = split_ext(&out);
-        let keep = MAX_NAME_BYTES.saturating_sub(ext.len());
-        let mut cut = keep.min(stem.len());
-        while !stem.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out = format!("{}{}", &stem[..cut], ext);
+        out = shorten(&out, "");
     }
     if out.is_empty() {
         "download".to_string()
@@ -89,19 +83,30 @@ pub fn sanitize(name: &str) -> String {
 /// nor its `.part`/control files exist in `dir`.
 pub fn unique_name(dir: &Path, name: &str) -> String {
     let taken = |n: &str| {
-        dir.join(n).exists()
-            || dir.join(format!("{n}{PART_SUFFIX}")).exists()
-            || dir.join(format!("{n}{CONTROL_SUFFIX}")).exists()
+        is_taken(&dir.join(n)) || is_taken(&part_path(dir, n)) || is_taken(&control_path(dir, n))
     };
     candidates(name)
         .find(|n| !taken(n))
         .expect("candidates are endless")
 }
 
+/// Is there anything at `path`, even a link that leads nowhere?
+pub fn is_taken(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
 /// `name`, then `name (1).ext`, `name (2).ext`, ...
 pub fn candidates(name: &str) -> impl Iterator<Item = String> + '_ {
+    let numbered = (1u32..).map(move |i| shorten(name, &format!(" ({i})")));
+    std::iter::once(name.to_string()).chain(numbered)
+}
+
+/// `name` with `addition` before its extension, and as much of it as fits.
+fn shorten(name: &str, addition: &str) -> String {
     let (stem, ext) = split_ext(name);
-    std::iter::once(name.to_string()).chain((1u32..).map(move |i| format!("{stem} ({i}){ext}")))
+    let keep = MAX_NAME_BYTES.saturating_sub(ext.len() + addition.len());
+    let stem = &stem[..stem.floor_char_boundary(keep)];
+    format!("{stem}{addition}{ext}")
 }
 
 pub fn part_path(dir: &Path, name: &str) -> PathBuf {
@@ -221,6 +226,9 @@ mod tests {
         let long = format!("{}.iso", "x".repeat(300));
         let s = sanitize(&long);
         assert!(s.len() <= MAX_NAME_BYTES && s.ends_with(".iso"));
+        for next in candidates(&sanitize(&"ż".repeat(300))).take(12) {
+            assert!(next.len() <= MAX_NAME_BYTES, "{next}");
+        }
     }
 
     #[test]

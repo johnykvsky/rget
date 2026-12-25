@@ -3,21 +3,22 @@
 
 use std::time::Duration;
 
-use ksni::TrayMethods;
 use rget_core::ipc::{Request, Response, Selection};
 use rget_core::manager::Handle;
 use rget_core::model::{Download, State};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::fmt::human;
 use crate::instance;
+use crate::tray_icon::{Entry, Event, Look, Picture, TrayIcon};
 
 /// How often the tooltip is refreshed and the setting checked.
 const TICK: Duration = Duration::from_secs(2);
-/// After a failure to show the icon (no tray on this desktop), try again this much later.
+/// After a failure (no session bus), try again this much later.
 const RETRY: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Cmd {
     Show,
     StartAll,
@@ -25,86 +26,72 @@ enum Cmd {
     Quit,
 }
 
-struct Tray {
-    summary: String,
-    tx: mpsc::UnboundedSender<Cmd>,
+/// The menu entry that tells what is going on, like the tooltip.
+const SUMMARY: &str = "summary";
+
+fn look(summary: &str) -> Look {
+    Look {
+        id: "rget",
+        title: "rget".into(),
+        detail: summary.into(),
+        pictures: [16, 22, 24, 32, 48, 64]
+            .map(|size| Picture {
+                size,
+                argb: crate::icon::argb(size),
+            })
+            .into(),
+        menu: vec![
+            Entry::text(SUMMARY, summary),
+            Entry::separator(),
+            Entry::item("show", "Show rget").icon("window-new"),
+            Entry::separator(),
+            Entry::item("start", "Start all").icon("media-playback-start"),
+            Entry::item("pause", "Pause all").icon("media-playback-pause"),
+            Entry::separator(),
+            Entry::item("quit", "Quit (stop downloads)").icon("application-exit"),
+        ],
+    }
 }
 
-impl ksni::Tray for Tray {
-    const MENU_ON_ACTIVATE: bool = false;
-
-    fn id(&self) -> String {
-        "rget".into()
+fn command(event: Event) -> Option<Cmd> {
+    match event {
+        Event::Click | Event::Menu("show") => Some(Cmd::Show),
+        Event::Menu("start") => Some(Cmd::StartAll),
+        Event::Menu("pause") => Some(Cmd::PauseAll),
+        Event::Menu("quit") => Some(Cmd::Quit),
+        _ => None,
     }
+}
 
-    fn title(&self) -> String {
-        "rget".into()
-    }
+struct Tray {
+    icon: TrayIcon,
+    /// Ends when the icon is dropped, or without a session bus.
+    task: JoinHandle<zbus::Result<()>>,
+}
 
-    fn category(&self) -> ksni::Category {
-        ksni::Category::ApplicationStatus
-    }
-
-    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        [16, 22, 24, 32, 48, 64]
-            .into_iter()
-            .map(|n| ksni::Icon {
-                width: n as i32,
-                height: n as i32,
-                data: crate::icon::argb(n),
-            })
-            .collect()
-    }
-
-    fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip {
-            title: "rget".into(),
-            description: self.summary.clone(),
-            ..Default::default()
-        }
-    }
-
-    fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.tx.send(Cmd::Show);
-    }
-
-    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        use ksni::menu::{MenuItem, StandardItem};
-        let item = |label: &str, icon: &str, cmd: Cmd| -> MenuItem<Self> {
-            StandardItem {
-                label: label.into(),
-                icon_name: icon.into(),
-                activate: Box::new(move |t: &mut Self| {
-                    let _ = t.tx.send(cmd);
-                }),
-                ..Default::default()
+impl Tray {
+    fn start(summary: &str, tx: mpsc::UnboundedSender<Cmd>) -> Self {
+        let (icon, run) = TrayIcon::new(look(summary), move |event| {
+            if let Event::Online(shown) = event {
+                tracing::info!("tray icon {}", if shown { "shown" } else { "not shown" });
+                set_flag(shown);
+            } else if let Some(cmd) = command(event) {
+                let _ = tx.send(cmd);
             }
-            .into()
-        };
-        vec![
-            StandardItem {
-                label: self.summary.clone(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            item("Show rget", "window-new", Cmd::Show),
-            MenuItem::Separator,
-            item("Start all", "media-playback-start", Cmd::StartAll),
-            item("Pause all", "media-playback-pause", Cmd::PauseAll),
-            MenuItem::Separator,
-            item("Quit (stop downloads)", "application-exit", Cmd::Quit),
-        ]
+        });
+        let task = tokio::spawn(run);
+        Self { icon, task }
     }
 
-    fn watcher_online(&self) {
-        set_flag(true);
+    fn update(&self, summary: &str) {
+        self.icon.set_detail(summary);
+        self.icon.set_label(SUMMARY, summary);
     }
 
-    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        set_flag(false);
-        true // keep waiting: the panel may come back (e.g. after a restart)
+    /// Takes the icon away, if it is still there, and tells why it ended.
+    async fn end(self) -> zbus::Result<()> {
+        drop(self.icon);
+        self.task.await.unwrap_or(Ok(()))
     }
 }
 
@@ -140,7 +127,7 @@ pub fn spawn(handle: Handle) {
 }
 
 async fn run(handle: Handle, tx: mpsc::UnboundedSender<Cmd>) {
-    let mut tray: Option<ksni::Handle<Tray>> = None;
+    let mut tray: Option<Tray> = None;
     let mut retry_at = tokio::time::Instant::now();
     let mut warned = false;
     loop {
@@ -150,46 +137,26 @@ async fn run(handle: Handle, tx: mpsc::UnboundedSender<Cmd>) {
             _ => Vec::new(),
         };
         let summary = summary(&downloads);
-        match (&tray, wanted) {
-            (Some(t), true) if t.is_closed() => tray = None,
-            (Some(t), true) => {
-                t.update(|tr| {
-                    if tr.summary != summary {
-                        tr.summary = summary;
+        tray = match tray {
+            Some(t) if !wanted || t.task.is_finished() => {
+                if let Err(e) = t.end().await {
+                    if !warned {
+                        tracing::warn!("no tray icon: {e}");
+                        warned = true;
                     }
-                })
-                .await;
-            }
-            (Some(t), false) => {
-                t.shutdown().await;
-                tray = None;
-                set_flag(false);
-            }
-            (None, true) if tokio::time::Instant::now() >= retry_at => {
-                match (Tray {
-                    summary,
-                    tx: tx.clone(),
-                })
-                .spawn()
-                .await
-                {
-                    Ok(t) => {
-                        tracing::info!("tray icon shown");
-                        set_flag(true);
-                        tray = Some(t);
-                        warned = false;
-                    }
-                    Err(e) => {
-                        if !warned {
-                            tracing::warn!("no tray icon: {e}");
-                            warned = true;
-                        }
-                        retry_at = tokio::time::Instant::now() + RETRY;
-                    }
+                    retry_at = tokio::time::Instant::now() + RETRY;
                 }
+                None
             }
-            _ => {}
-        }
+            Some(t) => {
+                t.update(&summary);
+                Some(t)
+            }
+            None if wanted && tokio::time::Instant::now() >= retry_at => {
+                Some(Tray::start(&summary, tx.clone()))
+            }
+            None => None,
+        };
         tokio::time::sleep(TICK).await;
     }
 }
@@ -247,4 +214,26 @@ fn summary(downloads: &[Download]) -> String {
         parts.push(format!("{failed} failed"));
     }
     parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_icon_and_its_menu_send_commands() {
+        let events = ["show", "start", "pause", "quit", SUMMARY].map(Event::Menu);
+        assert_eq!(
+            events.map(command),
+            [
+                Some(Cmd::Show),
+                Some(Cmd::StartAll),
+                Some(Cmd::PauseAll),
+                Some(Cmd::Quit),
+                None
+            ]
+        );
+        assert_eq!(command(Event::Click), Some(Cmd::Show));
+        assert_eq!(command(Event::MiddleClick), None);
+    }
 }

@@ -29,7 +29,7 @@ define not_root_home
 		echo "as root, give PREFIX: sudo make $@ PREFIX=/usr/local (or run make $@ without sudo)"; exit 1; fi
 endef
 
-.PHONY: help packages build release debug test check lint fmt run install uninstall clean distclean
+.PHONY: help build release debug test check lint fmt run install uninstall clean distclean
 
 # `make` alone only lists the targets.
 .DEFAULT_GOAL := help
@@ -47,7 +47,6 @@ help:
 	@echo "  make lint           formatting check + clippy (warnings are errors)"
 	@echo "  make check          lint + test"
 	@echo "  make fmt            format the code"
-	@echo "  make packages       list newer versions of the packages we use (changes nothing)"
 	@echo
 	@echo "Install:"
 	@echo "  make install        build and install for you, in $(PREFIX) (no sudo needed)"
@@ -59,10 +58,6 @@ help:
 	@echo "  make distclean      also remove stray *.part / *.part.rget files"
 	@echo
 	@echo "Packagers: DESTDIR is honoured, e.g. make install DESTDIR=pkg PREFIX=/usr"
-
-# Only reports (the script works for any Cargo project); to update, run `cargo update` (compatible versions) or edit Cargo.toml.
-packages:
-	@CARGO="$(CARGO)" scripts/packages.sh .
 
 # Cargo itself skips the work when nothing changed.
 build release:

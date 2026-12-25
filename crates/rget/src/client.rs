@@ -51,7 +51,7 @@ pub async fn call(client: &mut Client, req: &Request) -> anyhow::Result<Response
 }
 
 fn spawn_daemon() -> anyhow::Result<()> {
-    let exe = std::env::current_exe().context("cannot find the rget executable")?;
+    let exe = crate::instance::program().context("cannot find the rget executable")?;
     paths::ensure_private_dir(&paths::data_dir())?;
     let log_path = paths::log_path();
     let too_big = std::fs::metadata(&log_path).is_ok_and(|m| m.len() > MAX_LOG);

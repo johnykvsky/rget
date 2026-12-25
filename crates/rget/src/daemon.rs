@@ -36,6 +36,7 @@ pub async fn run() -> anyhow::Result<()> {
         .with_context(|| format!("cannot listen on {}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
 
+    let list_lock = lock_list()?;
     let list = paths::list_path();
     let store = Store::open(&list).with_context(|| format!("cannot load {}", list.display()))?;
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -62,6 +63,30 @@ pub async fn run() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&socket);
     crate::tray::clear_flag();
     tracing::info!("rget daemon stopped");
-    drop(lock);
+    drop((list_lock, lock));
     Ok(())
+}
+
+/// Keeps other services away from the list while the returned file is open.
+fn lock_list() -> anyhow::Result<std::fs::File> {
+    paths::ensure_private_dir(&paths::data_dir())?;
+    let path = paths::list_lock_path();
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "another rget daemon is already running with the same download list \
+             (it uses a different XDG_RUNTIME_DIR)"
+        ),
+        // Some network filesystems have no locks.
+        Err(std::fs::TryLockError::Error(e)) => {
+            tracing::warn!("cannot lock {}: {e}", path.display());
+        }
+    }
+    Ok(file)
 }

@@ -115,7 +115,8 @@ command line, so both always show the same list.
   menu, <kbd>Esc</kbd> closes that first.
   *File → Quit and stop all downloads* stops the background service too.
 - **Settings** (gear button, <kbd>Ctrl</kbd>+<kbd>,</kbd>): folder, downloads at once, connections,
-  retries, notifications, tray, start at login — the same as `rget config`.
+  retries, notifications, tray, start at login — the same as `rget config`. The theme (*Auto*
+  follows your desktop, *Light*, *Dark*) is only for the window. <kbd>Enter</kbd> saves.
 - **One window:** starting rget again brings the open window to the front.
 
 ### The tray icon
@@ -195,7 +196,7 @@ rget config autostart on             # start with your session (default off)
 The first `rget` command that needs it starts the background service (`rget daemon`) by
 itself. It keeps running after the terminal closes, so downloads continue. `rget shutdown`
 stops it; interrupted downloads continue automatically the next time it starts. Only one
-runs per user.
+runs per user, and only one for each download list.
 
 If the service did not stop normally (it crashed, was killed, or the power went off), the
 downloads that were running come back **paused** instead of starting by themselves. Nothing
@@ -207,7 +208,7 @@ downloads that had not started yet stay queued.
 | Download list and settings | `~/.local/share/rget/downloads.json` (readable JSON, private to you) |
 | Service log | `~/.local/share/rget/daemon.log` |
 | Control socket | `$XDG_RUNTIME_DIR/rget/rget.sock` (private to you) |
-| Window size and layout | `~/.local/share/rget/gui.ron` |
+| Window size, layout and theme | `~/.local/share/rget/gui.ron` |
 
 ### One-off downloads without the queue
 
@@ -287,10 +288,9 @@ multi-connection transfer.
 
 ```sh
 make debug      # debug build
-make test       # all tests
+make test       # all tests (they need dbus-daemon)
 make lint       # rustfmt check + clippy (warnings are errors)
 make check      # lint + test
-make packages   # list newer versions of the dependencies (changes nothing)
 make run ARGS="get https://example.com/file.bin"
 make clean      # remove build artifacts (cargo clean)
 make distclean  # also remove stray *.part / *.part.rget files

@@ -14,17 +14,20 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 egui = "0.38.1"
 egui-phosphor = "0.15.0"
 egui_extras = "0.38.1"
+egui_system_font_provider = "0.38.1"
 futures-util = "0.3.34"
 httpdate = "1.0.4"
-ksni = "0.3.9"
-rget-core = { version = "0.0.3", path = "../rget-core" }
+rget-core = { version = "0.0.4", path = "../rget-core" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "process"] }
 tokio-util = "0.7.20"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
-zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+# Not used in code. Same version as eframe uses: without this feature the window has no
+# title bar on GNOME Wayland.
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
+zbus = { version = "6.8.0", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [dev-dependencies]
 axum = "0.8.9"

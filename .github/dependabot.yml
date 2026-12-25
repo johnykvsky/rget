@@ -1,0 +1,25 @@
+# Once a month, GitHub looks for newer packages and opens pull requests. CI tests them.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      # These have to change together, and often need changes in our code.
+      egui:
+        patterns: ["egui*", "eframe", "epaint"]
+      # One pull request for all small updates. Larger ones come on their own.
+      small-updates:
+        update-types: [minor, patch]
+    ignore:
+      # Has to be the version that eframe uses.
+      - dependency-name: winit
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

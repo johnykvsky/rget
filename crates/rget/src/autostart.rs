@@ -27,7 +27,7 @@ pub fn set(on: bool) -> anyhow::Result<()> {
             _ => Ok(()),
         };
     }
-    let exe = std::env::current_exe().context("cannot find the rget executable")?;
+    let exe = crate::instance::program().context("cannot find the rget executable")?;
     let entry = entry(&exe.display().to_string());
     std::fs::create_dir_all(path.parent().expect("has a parent"))?;
     std::fs::write(&path, entry).with_context(|| format!("cannot write {}", path.display()))

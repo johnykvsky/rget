@@ -17,8 +17,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Linux only, like rget itself. No system libraries to install: X11, Wayland and OpenGL
-  # are loaded at run time, and TLS is rustls.
+  # Linux only, like rget itself. No system libraries are needed to build it: X11, Wayland
+  # and OpenGL are loaded at run time, and TLS is rustls.
   check:
     name: Formatting, clippy and tests
     runs-on: ubuntu-latest
@@ -32,12 +32,36 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # For the tests of the tray icon.
+      - name: Install the D-Bus daemon
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-daemon
+
       # The same commands as `make check` on your computer.
       - name: Formatting and clippy
         run: make lint
 
       - name: Tests
         run: make test
+
+  # The version Cargo.toml promises.
+  minimum-rust:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check --locked
 
   # Known security problems in the dependencies (rustsec.org).
   audit:

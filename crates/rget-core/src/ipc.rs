@@ -104,7 +104,9 @@ pub async fn write_msg<W: AsyncWrite + Unpin, T: Serialize>(
     w: &mut W,
     msg: &T,
 ) -> std::io::Result<()> {
-    let body = serde_json::to_vec(msg).expect("message serializes");
+    // A folder whose name is not UTF-8 cannot be sent.
+    let body = serde_json::to_vec(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     w.write_all(&(body.len() as u32).to_be_bytes()).await?;
     w.write_all(&body).await?;
     w.flush().await

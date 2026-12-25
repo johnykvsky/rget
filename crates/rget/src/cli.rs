@@ -1,5 +1,6 @@
 //! Commands that talk to the daemon: add, ls, info, pause, resume, rm, clean, config, watch, shutdown.
 
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -13,6 +14,18 @@ use rget_core::urls;
 
 use crate::client::{call, connect};
 use crate::fmt::{hms, human};
+
+/// Prints to standard output. Unlike `print!`, a reader that stops early (`rget ls | head`)
+/// is an error and not a crash; `main` ends quietly then.
+pub fn out(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
+}
+
+macro_rules! outln {
+    ($($arg:tt)*) => { out(&format!("{}\n", format_args!($($arg)*)))? };
+}
 
 /// Request options shared by `add` and `get`.
 #[derive(Args, Clone, Default)]
@@ -108,12 +121,8 @@ pub async fn add(mut args: AddArgs) -> anyhow::Result<()> {
     if args.clipboard {
         found.extend(urls::extract(&read_clipboard()?));
     }
-    let mut seen: Vec<String> = args.urls.clone();
-    found.retain(|u| {
-        let new = !seen.contains(u);
-        seen.push(u.clone());
-        new
-    });
+    let mut seen: HashSet<String> = args.urls.iter().cloned().collect();
+    found.retain(|u| seen.insert(u.clone()));
     if let Some(f) = &args.filter {
         found = urls::filter(found, f);
     }
@@ -124,7 +133,7 @@ pub async fn add(mut args: AddArgs) -> anyhow::Result<()> {
     if interactive {
         found = pick(found)?;
         if found.is_empty() && args.urls.is_empty() {
-            println!("nothing selected");
+            outln!("nothing selected");
             return Ok(());
         }
     }
@@ -139,6 +148,9 @@ pub async fn add(mut args: AddArgs) -> anyhow::Result<()> {
         }
         None => None,
     };
+    if let Some(d) = dir.as_ref().filter(|d| d.to_str().is_none()) {
+        bail!("the folder name is not valid UTF-8: {}", d.display());
+    }
     let options = args.opts.to_options()?;
     let items = args
         .urls
@@ -165,7 +177,7 @@ pub async fn add(mut args: AddArgs) -> anyhow::Result<()> {
     };
     for id in &ids {
         if let Response::Download { download: d } = call(&mut c, &Request::Get { id: *id }).await? {
-            println!("added #{id}  {}", d.url);
+            outln!("added #{id}  {}", d.url);
         }
     }
     for s in &skipped {
@@ -278,9 +290,9 @@ pub async fn ls(args: LsArgs) -> anyhow::Result<()> {
         downloads.retain(|d| args.states.contains(&d.state));
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&downloads)?);
+        outln!("{}", serde_json::to_string_pretty(&downloads)?);
     } else {
-        print!("{}", table(&downloads));
+        out(&table(&downloads))?;
     }
     Ok(())
 }
@@ -345,7 +357,7 @@ pub async fn info(id: Id, json: bool) -> anyhow::Result<()> {
         bail!("unexpected answer from the daemon");
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&d)?);
+        outln!("{}", serde_json::to_string_pretty(&d)?);
         return Ok(());
     }
     let mut rows: Vec<(&str, String)> = vec![
@@ -413,7 +425,7 @@ pub async fn info(id: Id, json: bool) -> anyhow::Result<()> {
         rows.push(("finished", time(t)));
     }
     for (k, v) in rows {
-        println!("{k:>15}  {v}");
+        outln!("{k:>15}  {v}");
     }
     Ok(())
 }
@@ -452,13 +464,13 @@ impl Targets {
 
 pub async fn pause(t: Targets) -> anyhow::Result<()> {
     let n = count(Request::Pause { ids: t.selection() }).await?;
-    println!("paused {n}");
+    outln!("paused {n}");
     Ok(())
 }
 
 pub async fn resume(t: Targets) -> anyhow::Result<()> {
     let n = count(Request::Resume { ids: t.selection() }).await?;
-    println!("resumed {n}");
+    outln!("resumed {n}");
     Ok(())
 }
 
@@ -477,7 +489,7 @@ pub async fn rm(args: RmArgs) -> anyhow::Result<()> {
         delete_files: args.delete_files,
     })
     .await?;
-    println!(
+    outln!(
         "removed {n}{}",
         if args.delete_files {
             " (with files)"
@@ -490,7 +502,7 @@ pub async fn rm(args: RmArgs) -> anyhow::Result<()> {
 
 pub async fn clean() -> anyhow::Result<()> {
     let n = count(Request::Clean).await?;
-    println!("removed {n} finished download(s) from the list");
+    outln!("removed {n} finished download(s) from the list");
     Ok(())
 }
 
@@ -512,7 +524,7 @@ pub async fn config(key: Option<String>, value: Option<String>) -> anyhow::Resul
             };
             crate::autostart::set(on)?;
         }
-        println!(
+        outln!(
             "{}",
             if crate::autostart::is_enabled() {
                 "on"
@@ -535,7 +547,7 @@ pub async fn config(key: Option<String>, value: Option<String>) -> anyhow::Resul
     };
     match key {
         Some(k) => match settings.get(&k) {
-            Some(v) => println!("{v}"),
+            Some(v) => outln!("{v}"),
             None => bail!(
                 "unknown setting {k:?} (known: {}, autostart)",
                 Settings::KEYS.join(", ")
@@ -543,14 +555,14 @@ pub async fn config(key: Option<String>, value: Option<String>) -> anyhow::Resul
         },
         None => {
             for k in Settings::KEYS {
-                println!("{k:>13}  {}", settings.get(k).unwrap_or_default());
+                outln!("{k:>13}  {}", settings.get(k).unwrap_or_default());
             }
             let autostart = if crate::autostart::is_enabled() {
                 "on"
             } else {
                 "off"
             };
-            println!("{:>13}  {autostart}", "autostart");
+            outln!("{:>13}  {autostart}", "autostart");
         }
     }
     Ok(())
@@ -576,18 +588,16 @@ pub async fn watch() -> anyhow::Result<()> {
             .filter(|d| d.state == State::Queued)
             .count();
         let speed: u64 = downloads.iter().map(|d| d.speed).sum();
-        let mut out = String::new();
+        let mut screen = String::new();
         if tty {
-            out.push_str("\x1b[H\x1b[2J"); // home + clear screen
+            screen.push_str("\x1b[H\x1b[2J"); // home + clear screen
         }
-        out.push_str(&table(&downloads));
-        out.push_str(&format!(
+        screen.push_str(&table(&downloads));
+        screen.push_str(&format!(
             "\n{running} running, {queued} queued, {}/s total   (Ctrl-C to quit)\n",
             human(speed)
         ));
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(out.as_bytes())?;
-        stdout.flush()?;
+        out(&screen)?;
     }
     Ok(())
 }
@@ -595,11 +605,11 @@ pub async fn watch() -> anyhow::Result<()> {
 pub async fn shutdown() -> anyhow::Result<()> {
     let socket = rget_core::paths::socket_path();
     let Ok(mut c) = rget_core::ipc::Client::connect(&socket).await else {
-        println!("the rget daemon is not running");
+        outln!("the rget daemon is not running");
         return Ok(());
     };
     // No version check: shutting down an incompatible daemon must always work.
     call(&mut c, &Request::Shutdown).await?;
-    println!("the rget daemon stopped");
+    outln!("the rget daemon stopped");
     Ok(())
 }

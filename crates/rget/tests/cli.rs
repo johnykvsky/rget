@@ -88,6 +88,41 @@ impl Env {
     }
 }
 
+/// Started without the session's environment, e.g. by cron.
+#[tokio::test]
+async fn only_one_daemon_per_list() {
+    let env = Env::new();
+    env.ok(&["add", "--paused", "http://127.0.0.1:9/a"]).await;
+    let mut second = env.command(&["daemon"]);
+    second.env("RGET_RUNTIME_DIR", env.data.join("other-run"));
+    let mut second = tokio::process::Command::from(second);
+    let out = tokio::time::timeout(Duration::from_secs(10), second.kill_on_drop(true).output());
+    let out = out.await.expect("it must not keep running").unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("same download list"), "{error}");
+}
+
+#[tokio::test]
+async fn odd_folders_and_early_readers_do_not_crash_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::new();
+    let mut add = env.command(&["add", "http://127.0.0.1:9/a", "-d"]);
+    add.arg(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+    let out = add.output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert!(error.contains("not valid UTF-8"), "{error}");
+
+    env.ok(&["config"]).await;
+    for args in [&["ls"][..], &["completions", "bash"], &["config"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = env.command(args).stdout(writer).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    }
+}
+
 impl Drop for Env {
     /// Never leave a daemon behind, even when a test fails.
     fn drop(&mut self) {

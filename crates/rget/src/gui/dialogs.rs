@@ -1,6 +1,8 @@
 //! Dialogs: Add download, Add batch, Settings, Remove.
 
-use egui::{RichText, Ui};
+use std::collections::HashMap;
+
+use egui::{RichText, ThemePreference, Ui};
 use egui_phosphor::regular as icon;
 use rget_core::Checksum;
 use rget_core::ipc::{Request, Selection};
@@ -37,6 +39,24 @@ fn buttons(ui: &mut Ui, ok_label: &str, ok_enabled: bool) -> (bool, bool) {
     });
     let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
     (ok, cancel || esc)
+}
+
+/// Enter was pressed just now. Not when it is held: it may have opened the dialog.
+fn enter_pressed(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if !modifiers.shift
+            )
+        })
+    })
 }
 
 // ---------------------------------------------------------------- Add
@@ -107,10 +127,13 @@ impl AddDialog {
                 ui.add(egui::Slider::new(&mut self.connections, 1..=16));
                 ui.end_row();
             });
-        ui.checkbox(&mut self.paused, "Add paused (start it later)");
-        // Enter starts a new line in the headers box; elsewhere it adds the download.
+        // Enter on a checkbox or on "Advanced" switches that, and starts a new line in the
+        // headers box; elsewhere it adds the download.
+        let mut used = ui
+            .checkbox(&mut self.paused, "Add paused (start it later)")
+            .clicked();
         let mut in_headers = false;
-        egui::CollapsingHeader::new("Advanced")
+        let advanced = egui::CollapsingHeader::new("Advanced")
             .default_open(!self.headers.is_empty())
             .show(ui, |ui| {
                 egui::Grid::new("add_adv")
@@ -152,10 +175,10 @@ impl AddDialog {
                         ui.end_row();
                     });
             });
+        used |= advanced.header_response.clicked();
         error_line(ui, &self.error);
         ui.separator();
-        let enter =
-            !in_headers && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+        let enter = !in_headers && !used && enter_pressed(ui);
         let (ok, cancel) = buttons(ui, "Add", !self.url.trim().is_empty());
         if cancel {
             return Outcome::Close;
@@ -234,11 +257,11 @@ impl BatchDialog {
         if self.parsed_from == self.text {
             return;
         }
-        let old = std::mem::take(&mut self.urls);
+        let old: HashMap<String, bool> = std::mem::take(&mut self.urls).into_iter().collect();
         self.urls = urls::extract(&self.text)
             .into_iter()
             .map(|u| {
-                let ticked = old.iter().find(|(o, _)| *o == u).is_none_or(|(_, t)| *t);
+                let ticked = old.get(&u).copied().unwrap_or(true);
                 (u, ticked)
             })
             .collect();
@@ -386,6 +409,7 @@ pub struct SettingsDialog {
     autostart_was: bool,
     autostart: bool,
     minimize_to_tray: bool,
+    theme: ThemePreference,
     error: Option<String>,
 }
 
@@ -393,14 +417,15 @@ pub struct SettingsDialog {
 pub struct SavedSettings {
     /// For the background service.
     pub requests: Vec<Request>,
-    /// Window preference.
+    /// Window preferences.
     pub minimize_to_tray: bool,
+    pub theme: ThemePreference,
     /// Start at login, if changed.
     pub autostart: Option<bool>,
 }
 
 impl SettingsDialog {
-    pub fn new(s: &Settings, minimize_to_tray: bool) -> Self {
+    pub fn new(s: &Settings, minimize_to_tray: bool, theme: ThemePreference) -> Self {
         let autostart = crate::autostart::is_enabled();
         SettingsDialog {
             original: s.clone(),
@@ -413,6 +438,7 @@ impl SettingsDialog {
             autostart_was: autostart,
             autostart,
             minimize_to_tray,
+            theme,
             error: None,
         }
     }
@@ -421,6 +447,8 @@ impl SettingsDialog {
     pub fn ui(&mut self, ui: &mut Ui) -> Result<Option<SavedSettings>, ()> {
         ui.heading(format!("{} Settings", icon::GEAR));
         ui.add_space(6.0);
+        // Enter on a checkbox switches it; elsewhere it saves.
+        let mut used = false;
         egui::Grid::new("settings_grid")
             .num_columns(2)
             .spacing([12.0, 10.0])
@@ -435,31 +463,53 @@ impl SettingsDialog {
                 ui.add(egui::Slider::new(&mut self.connections, 1..=16));
                 ui.end_row();
                 ui.label("Retries before failing");
-                ui.add(egui::Slider::new(&mut self.retries, 0..=100));
+                ui.add(egui::Slider::new(
+                    &mut self.retries,
+                    0..=self.original.retries.max(100),
+                ));
                 ui.end_row();
                 ui.label("Notifications");
-                ui.checkbox(
-                    &mut self.notifications,
-                    "Tell me when downloads finish or fail",
-                );
+                used |= ui
+                    .checkbox(
+                        &mut self.notifications,
+                        "Tell me when downloads finish or fail",
+                    )
+                    .clicked();
+                ui.end_row();
+                ui.label("Theme");
+                ui.horizontal(|ui| {
+                    for (theme, name) in [
+                        (ThemePreference::System, "Auto"),
+                        (ThemePreference::Light, "Light"),
+                        (ThemePreference::Dark, "Dark"),
+                    ] {
+                        used |= ui.selectable_value(&mut self.theme, theme, name).clicked();
+                    }
+                });
                 ui.end_row();
                 ui.label("Tray");
                 ui.vertical(|ui| {
-                    ui.checkbox(&mut self.tray, "Show an icon in the system tray");
-                    ui.add_enabled(
-                        self.tray,
-                        egui::Checkbox::new(
-                            &mut self.minimize_to_tray,
-                            "Minimising the window hides it in the tray",
-                        ),
-                    );
+                    used |= ui
+                        .checkbox(&mut self.tray, "Show an icon in the system tray")
+                        .clicked();
+                    used |= ui
+                        .add_enabled(
+                            self.tray,
+                            egui::Checkbox::new(
+                                &mut self.minimize_to_tray,
+                                "Minimising the window hides it in the tray",
+                            ),
+                        )
+                        .clicked();
                 });
                 ui.end_row();
                 ui.label("Login");
-                ui.checkbox(
-                    &mut self.autostart,
-                    "Start rget when I log in (in the tray, downloads continue)",
-                );
+                used |= ui
+                    .checkbox(
+                        &mut self.autostart,
+                        "Start rget when I log in (in the tray, downloads continue)",
+                    )
+                    .clicked();
                 ui.end_row();
             });
         error_line(ui, &self.error);
@@ -468,7 +518,7 @@ impl SettingsDialog {
         if cancel {
             return Err(());
         }
-        if !ok {
+        if !ok && (used || !enter_pressed(ui)) {
             return Ok(None);
         }
         let dir = match expand_folder(&self.folder) {
@@ -518,6 +568,7 @@ impl SettingsDialog {
         Ok(Some(SavedSettings {
             requests,
             minimize_to_tray: self.minimize_to_tray,
+            theme: self.theme,
             autostart: (self.autostart != self.autostart_was).then_some(self.autostart),
         }))
     }
@@ -559,10 +610,12 @@ impl RemoveDialog {
             ui.weak(format!("and {} more", n - 8));
         }
         ui.add_space(6.0);
-        ui.checkbox(
-            &mut self.delete_files,
-            "Also delete the downloaded files (and partial data)",
-        );
+        let used = ui
+            .checkbox(
+                &mut self.delete_files,
+                "Also delete the downloaded files (and partial data)",
+            )
+            .clicked();
         if self.delete_files {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -573,7 +626,7 @@ impl RemoveDialog {
         let (ok, cancel) = buttons(ui, "Remove", true);
         if cancel {
             Outcome::Close
-        } else if ok || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        } else if ok || (!used && enter_pressed(ui)) {
             Outcome::Send(Request::Remove {
                 ids: Selection::Ids(self.ids.clone()),
                 delete_files: self.delete_files,
@@ -619,6 +672,59 @@ mod tests {
             frame(&ctx, &mut d, vec![enter()]),
             Outcome::Send(Request::Add { .. })
         ));
+    }
+
+    fn tab(ctx: &egui::Context, mut ui: impl FnMut(&mut Ui), times: usize) {
+        for pressed in [true, false].repeat(times) {
+            let mut tab = enter();
+            if let egui::Event::Key {
+                key, pressed: p, ..
+            } = &mut tab
+            {
+                (*key, *p) = (egui::Key::Tab, pressed);
+            }
+            let input = egui::RawInput {
+                events: vec![tab],
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, &mut ui);
+            full.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn enter_on_a_checkbox_does_not_add() {
+        let ctx = egui::Context::default();
+        let mut d = AddDialog::new("https://a.com/x".into(), None);
+        frame(&ctx, &mut d, vec![]);
+        // Folder, name, slider and its number, checkbox.
+        tab(&ctx, |ui| drop(d.ui(ui)), 5);
+        assert!(matches!(frame(&ctx, &mut d, vec![enter()]), Outcome::Open));
+        assert!(d.paused);
+    }
+
+    #[test]
+    fn enter_saves_the_settings() {
+        let ctx = egui::Context::default();
+        let settings = Settings {
+            retries: 1000,
+            ..Default::default()
+        };
+        let mut d = SettingsDialog::new(&settings, true, ThemePreference::Dark);
+        let mut show = |events| {
+            let mut saved = None;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| saved = d.ui(ui).unwrap());
+            full.textures_delta.clear();
+            saved
+        };
+        assert!(show(vec![]).is_none());
+        let saved = show(vec![enter()]).unwrap();
+        assert!(saved.requests.is_empty(), "{:?}", saved.requests);
+        assert_eq!(saved.theme, ThemePreference::Dark);
     }
 
     #[test]

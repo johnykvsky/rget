@@ -9,6 +9,7 @@ mod icon;
 mod instance;
 mod notify;
 mod tray;
+mod tray_icon;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -82,8 +83,9 @@ fn main() -> ExitCode {
     init_logging(matches!(command, Command::Daemon));
     if let Command::Completions { shell } = command {
         use clap::CommandFactory;
-        clap_complete::generate(shell, &mut Cli::command(), "rget", &mut std::io::stdout());
-        return ExitCode::SUCCESS;
+        let mut script = Vec::new();
+        clap_complete::generate(shell, &mut Cli::command(), "rget", &mut script);
+        return report(cli::out(&String::from_utf8_lossy(&script)).map_err(Into::into));
     }
     if let Command::Gui = command {
         // The window must own the main thread; it runs its own small runtime for the IPC.
@@ -123,11 +125,18 @@ async fn run(command: Command) -> ExitCode {
 fn report(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if is_broken_pipe(&e) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rget: {e:#}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Whoever read our output has seen enough, e.g. `rget ls | head`.
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
 }
 
 /// `RGET_LOG=debug` (or e.g. `rget_core=trace`) prints diagnostics to stderr.

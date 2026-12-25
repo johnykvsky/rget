@@ -34,7 +34,7 @@ trait Notifications {
         summary: &str,
         body: &str,
         actions: &[&str],
-        hints: HashMap<&str, zbus::zvariant::Value<'_>>,
+        hints: HashMap<&str, zbus::Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
 
@@ -75,9 +75,9 @@ async fn run(mut rx: UnboundedReceiver<Event>) -> zbus::Result<()> {
             &[]
         };
         let hints = HashMap::from([
-            ("category", zbus::zvariant::Value::from(n.category)),
-            ("desktop-entry", zbus::zvariant::Value::from("rget")),
-            ("urgency", zbus::zvariant::Value::from(1u8)),
+            ("category", zbus::Variant::from(n.category)),
+            ("desktop-entry", zbus::Variant::from("rget")),
+            ("urgency", zbus::Variant::from(1u8)),
         ]);
         match proxy
             .notify("rget", 0, n.icon, &n.summary, &n.body, actions, hints, -1)

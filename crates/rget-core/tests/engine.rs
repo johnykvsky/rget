@@ -767,3 +767,42 @@ async fn forbidden_midway_is_not_retried_for_long() {
     let extra = link_dies_midway(403).await;
     assert!(extra <= 7, "{extra} more requests");
 }
+
+/// `rget get` does not know that its file got another name last time.
+#[tokio::test]
+async fn resumes_beside_a_file_with_the_same_name() {
+    let srv = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let req = cancel_multi_part_way(&srv, dir.path()).await;
+    let path = |name: &str| dir.path().join(name);
+    for end in ["part", "part.rget"] {
+        let (from, to) = (format!("big.bin.{end}"), format!("big (1).bin.{end}"));
+        std::fs::rename(path(&from), path(&to)).unwrap();
+    }
+    std::fs::write(path("big.bin"), "mine").unwrap();
+    let before = srv.log().len();
+
+    let fin = run(&req).await.0.unwrap();
+    assert_eq!(fin.path, dir.path().join("big (1).bin"));
+    assert!(std::fs::read(&fin.path).unwrap() == srv.expected());
+    assert_eq!(std::fs::read(dir.path().join("big.bin")).unwrap(), b"mine");
+    assert!(leftovers(dir.path()).is_empty());
+    // It went on where it was. The first request only learns the name.
+    assert!(
+        srv.log()[before + 1..]
+            .iter()
+            .all(|l| range_start(l) != Some(0))
+    );
+}
+
+#[tokio::test]
+async fn long_names_can_be_downloaded_twice() {
+    let srv = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = fast_request(srv.url("/data.bin"), dir.path());
+    req.file_name = Some(format!("{}.bin", "x".repeat(300)));
+    let first = run(&req).await.0.unwrap();
+    let second = run(&req).await.0.unwrap();
+    assert_ne!(first.path, second.path);
+    assert!(second.path.to_str().unwrap().ends_with(" (1).bin"));
+}

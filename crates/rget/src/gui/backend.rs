@@ -67,6 +67,18 @@ impl Backend {
         }
     }
 
+    /// Without a service, for tests.
+    #[cfg(test)]
+    pub fn idle() -> Backend {
+        Backend {
+            tx: mpsc::unbounded_channel().0,
+            snapshot: Arc::default(),
+            messages: Arc::default(),
+            quitting: Arc::default(),
+            _runtime: tokio::runtime::Runtime::new().expect("tokio runtime"),
+        }
+    }
+
     pub fn send(&self, req: Request) {
         let _ = self.tx.send(req);
     }

@@ -25,6 +25,22 @@ pub fn tray_available() -> bool {
     tray_flag_path().exists()
 }
 
+/// The rget program, to start it again or to have it started at login.
+pub fn program() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(without_deleted)
+}
+
+/// After an update, Linux calls the replaced program of a running process
+/// "/path/rget (deleted)". The new one is at the same place.
+fn without_deleted(path: PathBuf) -> PathBuf {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(real) if !path.exists() => PathBuf::from(OsStr::from_bytes(real)),
+        _ => path,
+    }
+}
+
 /// Sends `show` or `quit` to the open window. False if there is none.
 pub fn send(cmd: &str) -> bool {
     let Ok(mut s) = UnixStream::connect(socket_path()) else {
@@ -45,7 +61,7 @@ pub fn show_or_launch() {
     if send("show") {
         return;
     }
-    let launched = std::env::current_exe().and_then(|exe| {
+    let launched = program().and_then(|exe| {
         use std::os::unix::process::CommandExt;
         std::process::Command::new(exe)
             .arg("gui")
@@ -59,5 +75,21 @@ pub fn show_or_launch() {
         // Reap it when it exits.
         Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
         Err(e) => tracing::warn!("cannot open the window: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_program_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, old) = (dir.path().join("rget"), dir.path().join("rget (deleted)"));
+        assert_eq!(without_deleted(old.clone()), new);
+        assert_eq!(without_deleted(new.clone()), new);
+        // Really called that.
+        std::fs::write(&old, "").unwrap();
+        assert_eq!(without_deleted(old.clone()), old);
     }
 }

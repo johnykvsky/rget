@@ -5,6 +5,7 @@ mod app;
 mod backend;
 mod dialogs;
 mod logic;
+mod system_theme;
 
 /// Opens the window; returns when it is closed. If one is already open, brings it to the front.
 pub fn run() -> anyhow::Result<()> {
@@ -56,6 +57,8 @@ pub fn run() -> anyhow::Result<()> {
                 height: 64,
             }),
         persistence_path: Some(rget_core::paths::data_dir().join("gui.ron")),
+        // Added by the app when it is needed.
+        system_font_fallback: false,
         ..Default::default()
     };
     let result = eframe::run_native(

@@ -1,9 +1,13 @@
 //! The main window.
 
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use egui::{Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, Sense, Ui};
+use egui::epaint::text::{FallbackRequest, FontProvider};
+use egui::{
+    Align, Color32, Key, KeyboardShortcut, Layout, Modifiers, RichText, Sense, ThemePreference, Ui,
+};
 use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
 use rget_core::ipc::{Request, Selection as Ids};
@@ -15,6 +19,7 @@ use super::dialogs::{
     AddDialog, BatchDialog, Outcome, RemoveDialog, SettingsDialog, read_clipboard,
 };
 use super::logic::{Filter, Selection, read_dropped, title};
+use super::system_theme::System;
 use crate::fmt::{hms, human};
 
 const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
@@ -69,6 +74,9 @@ pub struct App {
     title: String,
     /// Close the window when it is minimised, if the tray icon can bring it back.
     minimize_to_tray: bool,
+    theme: ThemePreference,
+    /// Present once the theme was "system". Its thread runs until the window closes.
+    system: Option<System>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -77,6 +85,7 @@ struct Saved {
     filter: Filter,
     details: bool,
     minimize_to_tray: bool,
+    theme: ThemePreference,
 }
 
 impl Default for Saved {
@@ -85,6 +94,7 @@ impl Default for Saved {
             filter: Filter::All,
             details: true,
             minimize_to_tray: true,
+            theme: ThemePreference::System,
         }
     }
 }
@@ -97,12 +107,15 @@ impl App {
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
+        cc.egui_ctx.add_font_provider(system_fonts());
         let saved = cc
             .storage
             .and_then(|s| eframe::get_value::<Saved>(s, "rget"))
             .unwrap_or_default();
-        App {
+        let mut app = App {
             backend: Backend::start(cc.egui_ctx.clone(), instance),
+            theme: saved.theme,
+            system: None,
             minimize_to_tray: saved.minimize_to_tray,
             snap: Snapshot::default(),
             filter: saved.filter,
@@ -112,6 +125,20 @@ impl App {
             menu_open: false,
             message: None,
             title: String::new(),
+        };
+        app.apply_theme(&cc.egui_ctx);
+        app
+    }
+
+    /// egui is not told the theme of the desktop on Linux.
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let mut theme = self.theme;
+        if theme == ThemePreference::System {
+            let system = self.system.get_or_insert_with(|| System::follow(ctx));
+            theme = system.theme().map_or(theme, Into::into);
+        }
+        if ctx.options(|o| o.theme_preference) != theme {
+            ctx.set_theme(theme);
         }
     }
 
@@ -198,6 +225,7 @@ impl App {
                     acts.push(Action::Open(Dialog::Settings(SettingsDialog::new(
                         s,
                         self.minimize_to_tray,
+                        self.theme,
                     ))));
                 }
                 ui.separator();
@@ -413,6 +441,7 @@ impl App {
                     acts.push(Action::Open(Dialog::Settings(SettingsDialog::new(
                         s,
                         self.minimize_to_tray,
+                        self.theme,
                     ))));
                 }
             });
@@ -776,6 +805,7 @@ impl App {
                 acts.push(Action::Open(Dialog::Settings(SettingsDialog::new(
                     s,
                     self.minimize_to_tray,
+                    self.theme,
                 ))));
             }
             if i.consume_shortcut(&QUIT) {
@@ -784,13 +814,11 @@ impl App {
             if i.consume_shortcut(&SELECT_ALL) {
                 self.selection.select_all(&visible);
             }
-            if i.consume_key(Modifiers::NONE, Key::Delete) && !self.selection.is_empty() {
-                acts.push(Action::Remove {
-                    delete_files: false,
-                });
-            }
-            if i.consume_key(Modifiers::SHIFT, Key::Delete) && !self.selection.is_empty() {
-                acts.push(Action::Remove { delete_files: true });
+            // Shift first: a key without modifiers also matches when Shift is held.
+            for (modifiers, delete_files) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
+                if i.consume_key(modifiers, Key::Delete) && !self.selection.is_empty() {
+                    acts.push(Action::Remove { delete_files });
+                }
             }
             if !self.menu_open && i.consume_key(Modifiers::NONE, Key::Escape) {
                 acts.push(Action::Hide);
@@ -909,6 +937,7 @@ impl App {
                             self.backend.send(r);
                         }
                         self.minimize_to_tray = saved.minimize_to_tray;
+                        self.theme = saved.theme;
                         if let Some(on) = saved.autostart
                             && let Err(e) = crate::autostart::set(on)
                         {
@@ -966,6 +995,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
         self.snap = self.backend.snapshot();
         let messages = self.backend.take_messages();
         if !messages.is_empty() {
@@ -1026,9 +1056,21 @@ impl eframe::App for App {
                 filter: self.filter,
                 details: self.details,
                 minimize_to_tray: self.minimize_to_tray,
+                theme: self.theme,
             },
         );
     }
+}
+
+/// Finds characters that our fonts lack, such as Chinese, in the fonts of the system. Listing
+/// those is slow and rarely needed, so it starts with the first such character.
+fn system_fonts() -> Arc<dyn FontProvider> {
+    let fonts = OnceLock::new();
+    Arc::new(move |request: &FallbackRequest<'_>| {
+        fonts
+            .get_or_init(egui_system_font_provider::SystemFontProvider::new)
+            .font_for(request)
+    })
 }
 
 fn state_icon(d: &Download, ui: &Ui) -> (&'static str, Color32) {
@@ -1063,5 +1105,81 @@ fn ago(t: i64) -> String {
         60..3600 => format!("{} min ago", s / 60),
         3600..86400 => format!("{} h ago", s / 3600),
         _ => format!("{} days ago", s / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> App {
+        App {
+            backend: Backend::idle(),
+            snap: Snapshot::default(),
+            filter: Filter::All,
+            details: true,
+            selection: Selection::default(),
+            dialog: None,
+            menu_open: false,
+            message: None,
+            title: String::new(),
+            minimize_to_tray: true,
+            theme: ThemePreference::Light,
+            system: None,
+        }
+    }
+
+    #[test]
+    fn shift_del_also_deletes_the_files() {
+        let mut app = test_app();
+        app.selection.select_all(&[1]);
+        for (modifiers, expected) in [(Modifiers::NONE, false), (Modifiers::SHIFT, true)] {
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key: Key::Delete,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut acts = Vec::new();
+            egui::Context::default()
+                .run_ui(input, |ui| app.shortcuts(ui.ctx(), &mut acts))
+                .drop_without_applying_deltas();
+            assert!(
+                matches!(acts[..], [Action::Remove { delete_files }] if delete_files == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn the_theme_is_remembered() {
+        // Saved by a version without themes.
+        let old: Saved = serde_json::from_str(r#"{"details":false}"#).unwrap();
+        assert!(!old.details && old.theme == ThemePreference::System);
+        let saved = Saved {
+            theme: ThemePreference::Light,
+            ..old
+        };
+        let text = serde_json::to_string(&saved).unwrap();
+        let again: Saved = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.theme, ThemePreference::Light);
+    }
+
+    #[test]
+    fn the_theme_setting_is_applied() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        for theme in [ThemePreference::Light, ThemePreference::Dark] {
+            app.theme = theme;
+            app.apply_theme(&ctx);
+            assert_eq!(ctx.options(|o| o.theme_preference), theme);
+        }
+        assert!(app.system.is_none(), "the desktop is only asked for Auto");
     }
 }

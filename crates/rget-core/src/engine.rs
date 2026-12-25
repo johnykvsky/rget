@@ -368,6 +368,9 @@ impl Active {
             let part = filename::part_path(dir, &candidate);
             let ctrl_path = filename::control_path(dir, &candidate);
             if !part.exists() && !ctrl_path.exists() {
+                if filename::is_taken(&dir.join(&candidate)) {
+                    continue; // another file has this name, so ours got the next one
+                }
                 return Ok(None); // end of the taken names
             }
             if Control::load(&ctrl_path)?.is_none_or(|c| c.url != url) || !part.exists() {
@@ -1251,6 +1254,24 @@ impl Ctx {
 
 // ------------------------------------------------------------------ finish
 
+/// Renames, unless something is called `to` already: then it returns false.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST) => Ok(false),
+        // Not every filesystem can do this in one step.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+            if filename::is_taken(to) {
+                return Ok(false);
+            }
+            std::fs::rename(from, to).map(|()| true)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 async fn finish(
     mut s: Active,
     req: &Request,
@@ -1292,13 +1313,11 @@ async fn finish(
     }
 
     // Someone may have created a file with our name meanwhile: never overwrite it.
-    let final_name = if s.dir.join(&s.name).exists() {
-        filename::unique_name(&s.dir, &s.name)
-    } else {
-        s.name.clone()
-    };
+    let mut final_name = s.name.clone();
+    while !rename_new(&part, &s.dir.join(&final_name))? {
+        final_name = filename::unique_name(&s.dir, &s.name);
+    }
     let path = s.dir.join(&final_name);
-    std::fs::rename(&part, &path)?;
     match std::fs::remove_file(s.control_path()) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -1542,6 +1561,23 @@ mod tests {
         sh.ctrl.segments[0].done = 500;
         sh.ctrl.segments[1].done = 500;
         assert!(sh.is_complete());
+    }
+
+    #[test]
+    fn renaming_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (from, to) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        assert!(!rename_new(&from, &to).unwrap());
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        // A link to nowhere is something, too.
+        std::fs::remove_file(&to).unwrap();
+        std::os::unix::fs::symlink("nowhere", &to).unwrap();
+        assert!(!rename_new(&from, &to).unwrap());
+        assert_eq!(filename::unique_name(tmp.path(), "b"), "b (1)");
+        assert!(rename_new(&from, &tmp.path().join("c")).unwrap());
+        assert!(!from.exists());
     }
 
     #[test]
