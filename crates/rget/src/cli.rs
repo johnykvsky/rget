@@ -245,30 +245,6 @@ fn parse_selection(s: &str, n: usize) -> Result<Vec<usize>, String> {
     Ok(picked.into_iter().collect())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{is_secret_header, parse_selection};
-
-    #[test]
-    fn secret_headers() {
-        for h in ["Authorization", "X-Api-Key", "Private-Token", "Cookie"] {
-            assert!(is_secret_header(h), "{h}");
-        }
-        assert!(!is_secret_header("Accept-Language"));
-    }
-
-    #[test]
-    fn selections() {
-        assert_eq!(parse_selection("1-3,7", 9).unwrap(), [0, 1, 2, 6]);
-        assert_eq!(parse_selection(" 2 2, 1 ", 3).unwrap(), [0, 1]);
-        assert!(parse_selection("0", 3).is_err());
-        assert!(parse_selection("4", 3).is_err());
-        assert!(parse_selection("3-1", 3).is_err());
-        assert!(parse_selection("x", 3).is_err());
-        assert!(parse_selection(",", 3).is_err());
-    }
-}
-
 #[derive(Args)]
 pub struct LsArgs {
     /// Machine-readable output.
@@ -612,4 +588,28 @@ pub async fn shutdown() -> anyhow::Result<()> {
     call(&mut c, &Request::Shutdown).await?;
     outln!("the rget daemon stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_secret_header, parse_selection};
+
+    #[test]
+    fn secret_headers() {
+        for h in ["Authorization", "X-Api-Key", "Private-Token", "Cookie"] {
+            assert!(is_secret_header(h), "{h}");
+        }
+        assert!(!is_secret_header("Accept-Language"));
+    }
+
+    #[test]
+    fn selections() {
+        assert_eq!(parse_selection("1-3,7", 9).unwrap(), [0, 1, 2, 6]);
+        assert_eq!(parse_selection(" 2 2, 1 ", 3).unwrap(), [0, 1]);
+        assert!(parse_selection("0", 3).is_err());
+        assert!(parse_selection("4", 3).is_err());
+        assert!(parse_selection("3-1", 3).is_err());
+        assert!(parse_selection("x", 3).is_err());
+        assert!(parse_selection(",", 3).is_err());
+    }
 }
