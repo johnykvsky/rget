@@ -1,0 +1,85 @@
+# Started by hand: Actions > Release > Run workflow, or `gh workflow run release.yml`.
+# Builds main and publishes it as the version in Cargo.toml.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+env:
+  CARGO_TERM_COLOR: always
+  # Older releases are deleted, with their tags.
+  KEEP: 3
+
+jobs:
+  release:
+    # Decides the oldest glibc that the program runs with.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Build scripts of dependencies must not find the token.
+          persist-credentials: false
+
+      # Before the build, so that a forgotten version bump fails at once.
+      - name: Version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases are made from main only"; exit 1
+          fi
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [ -n "$version" ] || { echo "::error::No version in Cargo.toml"; exit 1; }
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[].name')
+          if grep -qxF "v$version" <<< "$tags"; then
+            echo "::error::v$version exists already: raise the version in Cargo.toml"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "NAME=rget-$version-linux-x86_64" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # No cache: releases are rare, and it would push out the caches of CI.
+      - name: Build and package
+        run: |
+          share="$PWD/dist/$NAME/share"
+          # systemd looks for user units in ~/.local/share, not in ~/.local/lib.
+          make install DESTDIR="$PWD/dist/$NAME" PREFIX= UNITDIR="$share/systemd/user"
+          # `make install` writes the full path of the program, which is not known here.
+          # systemd does not search ~/.local/bin, so the unit names it (%h is the home folder).
+          sed 's|@BIN@|rget|' data/rget.desktop > "$share/applications/rget.desktop"
+          sed 's|@BIN@|%h/.local/bin/rget|' data/rget.service > "$share/systemd/user/rget.service"
+          install -Dm644 LICENSE "$share/licenses/rget/LICENSE"
+          "dist/$NAME/bin/rget" --version
+          cd dist
+          tar --owner=0 --group=0 -czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          tar -tvf "$NAME.tar.gz"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "rget $VERSION" --generate-notes
+
+      - name: Delete old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release list --limit 100 --exclude-drafts --json tagName,publishedAt \
+            --jq "sort_by(.publishedAt) | reverse | .[$KEEP:] | .[].tagName" |
+          while read -r tag; do
+            gh release delete "$tag" --cleanup-tag --yes
+          done

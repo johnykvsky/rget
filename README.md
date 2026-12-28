@@ -69,6 +69,19 @@ job and tries to do it very well.
 
 ## Installation
 
+### Download
+
+[Releases](https://github.com/johnykvsky/rget/releases) have a build for x86-64, made on Ubuntu
+24.04: it needs glibc 2.39 or newer, and OpenGL for the window. To install it for the current user,
+with `~/.local/bin` in your `PATH`:
+
+```sh
+tar -xzf rget-*-linux-x86_64.tar.gz -C ~/.local --strip-components=1
+update-desktop-database ~/.local/share/applications
+```
+
+This installs the same files as `make install` below.
+
 ### From source
 
 You need a Rust toolchain (1.95 or newer; install with [rustup](https://rustup.rs/)) and `make`.
