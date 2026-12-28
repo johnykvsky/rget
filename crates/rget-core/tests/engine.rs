@@ -468,6 +468,12 @@ async fn server_without_ranges_uses_one_connection() {
 /// Cancels a 4-connection download part-way and returns the request to resume it.
 async fn cancel_multi_part_way(srv: &Arc<Server>, dir: &Path) -> Request {
     big_slow_server(srv);
+    // Every connection stops after 1 MiB: the download cannot end before it is cancelled,
+    // however slow or fast the machine is.
+    srv.set(|c| {
+        c.stall_after = 1024 * 1024;
+        c.stall_count = 4;
+    });
     let req = multi_request(srv.url("/big.bin"), dir, 4);
     let client = rget_core::client().unwrap();
     let (tx, mut rx) = watch::channel(Progress::default());
@@ -481,6 +487,7 @@ async fn cancel_multi_part_way(srv: &Arc<Server>, dir: &Path) -> Request {
         .unwrap();
     cancel.cancel();
     assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
+    srv.set(|c| c.stall_count = 0);
     let ctrl: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("big.bin.part.rget")).unwrap()).unwrap();
     let segments = ctrl["segments"].as_array().unwrap();
