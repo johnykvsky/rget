@@ -3,6 +3,7 @@
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -16,15 +17,15 @@ const MAX_LOG: u64 = 1024 * 1024;
 /// Connects to the daemon. With `autostart`, starts it first if it is not running.
 pub async fn connect(autostart: bool) -> anyhow::Result<Client> {
     let socket = paths::socket_path();
-    let mut client = match Client::connect(&socket).await {
-        Ok(c) => c,
-        Err(_) if autostart => {
+    let (client, pong) = match greet(&socket).await {
+        Some(c) => c,
+        None if autostart => {
             spawn_daemon()?;
             wait_for_daemon().await?
         }
-        Err(_) => bail!("the rget daemon is not running"),
+        None => bail!("the rget daemon is not running"),
     };
-    match client.call(&Request::Ping).await? {
+    match pong {
         Response::Pong { protocol, .. } if protocol != PROTOCOL => bail!(
             "the running rget daemon is incompatible with this rget (protocol {protocol}, need {PROTOCOL}); \
              stop it with `rget shutdown` and try again"
@@ -36,6 +37,16 @@ pub async fn connect(autostart: bool) -> anyhow::Result<Client> {
         _ => {}
     }
     Ok(client)
+}
+
+/// Connects and checks that the daemon answers. One that is just stopping does not count:
+/// it may still accept connections, but no requests.
+pub async fn greet(socket: &Path) -> Option<(Client, Response)> {
+    let mut client = Client::connect(socket).await.ok()?;
+    match client.call(&Request::Ping).await {
+        Ok(pong @ Response::Pong { .. }) => Some((client, pong)),
+        _ => None,
+    }
 }
 
 /// Sends a request; daemon-side errors become `Err`.
@@ -77,11 +88,12 @@ fn spawn_daemon() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn wait_for_daemon() -> anyhow::Result<Client> {
+/// Waits longer than a new daemon waits for a stopping one (`daemon::LOCK_WAIT`).
+async fn wait_for_daemon() -> anyhow::Result<(Client, Response)> {
     let socket = paths::socket_path();
-    for _ in 0..100 {
+    for _ in 0..160 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Ok(c) = Client::connect(&socket).await {
+        if let Some(c) = greet(&socket).await {
             return Ok(c);
         }
     }

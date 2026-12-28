@@ -162,6 +162,8 @@ pub async fn serve(listener: UnixListener, handle: Handle, stop: CancellationTok
             }
         });
     }
+    // New clients are refused from here on, instead of waiting for an answer in vain.
+    drop(listener);
     // Else the process could end before `rget shutdown` gets its answer.
     let _ = tokio::time::timeout(DRAIN, async {
         while clients.join_next().await.is_some() {}

@@ -2,6 +2,8 @@
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use rget_core::ipc::{self, Request};
@@ -11,6 +13,10 @@ use rget_core::store::Store;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
+
+/// How long to wait for a daemon that is stopping. It answers `rget shutdown` before it
+/// ends, and may then take 2 seconds more to send its last answers.
+const LOCK_WAIT: Duration = Duration::from_secs(4);
 
 pub async fn run() -> anyhow::Result<()> {
     let runtime = paths::runtime_dir();
@@ -24,13 +30,9 @@ pub async fn run() -> anyhow::Result<()> {
         .truncate(false)
         .write(true)
         .open(paths::lock_path())?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => bail!("another rget daemon is already running"),
-        Err(std::fs::TryLockError::Error(e)) => return Err(e).context("cannot lock"),
-    }
-
     let socket = paths::socket_path();
+    wait_for_lock(&lock, &socket).await?;
+
     let _ = std::fs::remove_file(&socket); // left over from a crash; we hold the lock
     let listener = UnixListener::bind(&socket)
         .with_context(|| format!("cannot listen on {}", socket.display()))?;
@@ -65,6 +67,24 @@ pub async fn run() -> anyhow::Result<()> {
     tracing::info!("rget daemon stopped");
     drop((list_lock, lock));
     Ok(())
+}
+
+/// Takes the lock. Waits while its owner is stopping, but not for one that still answers.
+async fn wait_for_lock(lock: &std::fs::File, socket: &Path) -> anyhow::Result<()> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).context("cannot lock"),
+        }
+        let greeting = tokio::time::timeout(Duration::from_secs(1), crate::client::greet(socket));
+        let running = matches!(greeting.await, Ok(Some(_)));
+        if running || Instant::now() >= deadline {
+            bail!("another rget daemon is already running");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Keeps other services away from the list while the returned file is open.

@@ -103,6 +103,25 @@ async fn only_one_daemon_per_list() {
     assert!(error.contains("same download list"), "{error}");
 }
 
+/// `rget shutdown` returns a little before the old daemon has released its lock.
+#[tokio::test]
+async fn a_new_daemon_waits_for_a_stopping_one() {
+    use std::os::unix::fs::DirBuilderExt;
+    let env = Env::new();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&env.runtime)
+        .unwrap();
+    let lock = std::fs::File::create(env.runtime.join("rget.lock")).unwrap();
+    lock.lock().unwrap();
+    let release = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(lock);
+    };
+    let (list, ()) = tokio::join!(env.list(), release);
+    assert!(list.is_empty());
+}
+
 #[tokio::test]
 async fn odd_folders_and_early_readers_do_not_crash_it() {
     use std::os::unix::ffi::OsStrExt;
