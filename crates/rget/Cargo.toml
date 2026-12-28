@@ -27,7 +27,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 # Not used in code. Same version as eframe uses: without this feature the window has no
 # title bar on GNOME Wayland.
 winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
-zbus = { version = "6.8.0", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = { version = "6.9.0", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [dev-dependencies]
 axum = "0.8.9"
