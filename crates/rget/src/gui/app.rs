@@ -67,6 +67,8 @@ pub struct App {
     filter: Filter,
     details: bool,
     selection: Selection,
+    /// Row to scroll to in this frame, after an arrow key.
+    scroll_to: Option<usize>,
     dialog: Option<Dialog>,
     /// A menu was open at the end of the last frame: Esc then closes it, not the window.
     menu_open: bool,
@@ -121,6 +123,7 @@ impl App {
             filter: saved.filter,
             details: saved.details,
             selection: Selection::default(),
+            scroll_to: None,
             dialog: None,
             menu_open: false,
             message: None,
@@ -535,7 +538,11 @@ impl App {
         // Labels would otherwise take the click for text selection and the row would not be selected.
         ui.style_mut().interaction.selectable_labels = false;
         let row_h = 24.0;
-        TableBuilder::new(ui)
+        let mut table = TableBuilder::new(ui);
+        if let Some(row) = self.scroll_to.take() {
+            table = table.scroll_to_row(row, None);
+        }
+        table
             .striped(true)
             .sense(Sense::click())
             .resizable(true)
@@ -629,6 +636,8 @@ impl App {
 
                     let r = row.response();
                     if r.clicked() {
+                        // Reached with Tab before: it would keep the keys from shortcuts().
+                        r.surrender_focus();
                         self.selection.click(d.id, mods.command, mods.shift, &ids);
                     }
                     if r.double_clicked() {
@@ -815,9 +824,29 @@ impl App {
                 self.selection.select_all(&visible);
             }
             // Shift first: a key without modifiers also matches when Shift is held.
+            if !self.menu_open {
+                for (modifiers, shift) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
+                    for (key, down) in [(Key::ArrowUp, false), (Key::ArrowDown, true)] {
+                        for _ in 0..i.count_and_consume_key(modifiers, key) {
+                            self.scroll_to = self.selection.step(down, shift, &visible);
+                        }
+                    }
+                }
+            }
             for (modifiers, delete_files) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
                 if i.consume_key(modifiers, Key::Delete) && !self.selection.is_empty() {
-                    acts.push(Action::Remove { delete_files });
+                    let sel = self.selected();
+                    // Nothing is lost when finished ones leave the list, so don't ask.
+                    if !delete_files
+                        && !sel.is_empty()
+                        && sel.iter().all(|d| d.state == State::Done)
+                    {
+                        let ids = Ids::Ids(sel.iter().map(|d| d.id).collect());
+                        self.selection.clear();
+                        acts.push(Action::Send(Request::Remove { ids, delete_files }));
+                    } else {
+                        acts.push(Action::Remove { delete_files });
+                    }
                 }
             }
             if !self.menu_open && i.consume_key(Modifiers::NONE, Key::Escape) {
@@ -1119,6 +1148,7 @@ mod tests {
             filter: Filter::All,
             details: true,
             selection: Selection::default(),
+            scroll_to: None,
             dialog: None,
             menu_open: false,
             message: None,
@@ -1155,6 +1185,131 @@ mod tests {
                 matches!(acts[..], [Action::Remove { delete_files }] if delete_files == expected)
             );
         }
+    }
+
+    #[test]
+    fn rows_are_selected_with_mouse_and_keys() {
+        let mut app = test_app();
+        app.snap.downloads = (1..=50)
+            .map(|id| Download {
+                id,
+                url: format!("http://x/{id}"),
+                dir: "/dl".into(),
+                file_name: None,
+                options: Default::default(),
+                state: State::Done,
+                downloaded: 1,
+                total: Some(1),
+                error: None,
+                sha256: None,
+                added_at: 0,
+                finished_at: None,
+                speed: 0,
+                connections: 0,
+                retries: 0,
+                note: None,
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let mut frame = |modifiers, event: Option<egui::Event>| {
+            let mut events = vec![egui::Event::ModifiersChanged(modifiers)];
+            events.extend(event);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut acts = Vec::new();
+            ctx.run_ui(input, |ui| {
+                app.shortcuts(ui.ctx(), &mut acts);
+                app.table(ui, &mut acts);
+            })
+            .drop_without_applying_deltas();
+            (app.selection.ids(), acts)
+        };
+        let key = |key, modifiers| {
+            Some(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            })
+        };
+        let (none, shift, ctrl) = (
+            Modifiers::NONE,
+            Modifiers::SHIFT,
+            Modifiers::CTRL | Modifiers::COMMAND,
+        );
+        frame(none, None);
+        frame(none, None);
+        let mut click = |y, modifiers| {
+            let pos = egui::pos2(200.0, y);
+            frame(modifiers, Some(egui::Event::PointerMoved(pos)));
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                };
+                frame(modifiers, Some(event));
+            }
+            frame(modifiers, None).0
+        };
+        let first = click(60.0, none);
+        assert_eq!(first.len(), 1);
+        let two = click(150.0, ctrl);
+        assert!(two.len() == 2 && two[0] == first[0], "{two:?}");
+        assert_eq!(click(150.0, ctrl), first, "Ctrl+click again takes it out");
+        assert_eq!(click(60.0, none), first);
+
+        frame(shift, key(Key::ArrowDown, shift));
+        let (ids, _) = frame(shift, key(Key::ArrowDown, shift));
+        assert_eq!(ids, [first[0], first[0] + 1, first[0] + 2]);
+
+        let (ids, _) = frame(ctrl, key(Key::A, ctrl));
+        assert_eq!(ids.len(), 50);
+        let (ids, acts) = frame(none, key(Key::Delete, none));
+        assert!(ids.is_empty());
+        assert!(
+            matches!(
+                &acts[..],
+                [Action::Send(Request::Remove { ids: Ids::Ids(ids), delete_files: false })]
+                    if ids.len() == 50
+            ),
+            "finished: removed without asking, files kept"
+        );
+
+        frame(ctrl, key(Key::A, ctrl));
+        let (_, acts) = frame(shift, key(Key::Delete, shift));
+        assert!(
+            matches!(acts[..], [Action::Remove { delete_files: true }]),
+            "deleting files always asks"
+        );
+
+        app.snap.downloads[7].state = State::Paused;
+        app.selection.select_all(&[7, 8]);
+        let input = egui::RawInput {
+            events: key(Key::Delete, none).into_iter().collect(),
+            ..Default::default()
+        };
+        let mut acts = Vec::new();
+        egui::Context::default()
+            .run_ui(input, |ui| app.shortcuts(ui.ctx(), &mut acts))
+            .drop_without_applying_deltas();
+        assert!(
+            matches!(
+                acts[..],
+                [Action::Remove {
+                    delete_files: false
+                }]
+            ),
+            "one is not finished: ask"
+        );
     }
 
     #[test]

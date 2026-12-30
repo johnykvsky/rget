@@ -119,9 +119,11 @@ command line, so both always show the same list.
   to paste text with many links, filter them and tick the ones you want.
 - **Paste anywhere:** <kbd>Ctrl</kbd>+<kbd>V</kbd> in the window adds the links in the clipboard.
   Dropping a text file on the window adds the links in it.
-- **Select** with click, <kbd>Ctrl</kbd>+click, <kbd>Shift</kbd>+click, <kbd>Ctrl</kbd>+<kbd>A</kbd>; then start,
-  pause or remove from the toolbar, the Download menu or the right-click menu.
-  <kbd>Del</kbd> removes (asks first), <kbd>Shift</kbd>+<kbd>Del</kbd> removes and deletes the files.
+- **Select** with click, <kbd>Ctrl</kbd>+click, <kbd>Shift</kbd>+click, <kbd>Ctrl</kbd>+<kbd>A</kbd>, or
+  <kbd>↑</kbd>/<kbd>↓</kbd> (with <kbd>Shift</kbd> to mark several); then start, pause or remove
+  from the toolbar, the Download menu or the right-click menu.
+  <kbd>Del</kbd> removes from the list and keeps the files (asks first if any is unfinished),
+  <kbd>Shift</kbd>+<kbd>Del</kbd> removes and deletes the files (always asks).
 - **Double-click** a finished download to open it, any other to open its folder.
 - **Close** the window (<kbd>Ctrl</kbd>+<kbd>Q</kbd>) and downloads keep going in the background.
   <kbd>Esc</kbd> hides it in the tray (or minimises it, without a tray icon); in a dialog or

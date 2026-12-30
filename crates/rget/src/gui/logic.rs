@@ -58,16 +58,20 @@ impl Filter {
     }
 }
 
-/// Multi-selection with click, Ctrl+click and Shift+click, like a file manager.
+/// Multi-selection with click, Ctrl+click, Shift+click and the arrow keys, like a file manager.
 #[derive(Debug, Default)]
 pub struct Selection {
     ids: BTreeSet<Id>,
+    /// Where a Shift range starts.
     anchor: Option<Id>,
+    /// The row used last: the arrow keys go on from here.
+    cursor: Option<Id>,
 }
 
 impl Selection {
     /// `visible`: the ids in display order (for Shift ranges).
     pub fn click(&mut self, id: Id, ctrl: bool, shift: bool, visible: &[Id]) {
+        self.cursor = Some(id);
         if shift && let Some(anchor) = self.anchor {
             let pos = |x: Id| visible.iter().position(|&v| v == x);
             if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
@@ -95,7 +99,27 @@ impl Selection {
             self.ids.clear();
             self.ids.insert(id);
             self.anchor = Some(id);
+            self.cursor = Some(id);
         }
+    }
+
+    /// Up or Down: selects the next row, or with Shift the range up to it.
+    /// Returns its position in `visible`, to scroll there.
+    pub fn step(&mut self, down: bool, shift: bool, visible: &[Id]) -> Option<usize> {
+        let last = visible.len().checked_sub(1)?;
+        let pos = |x: Id| visible.iter().position(|&v| v == x);
+        let to = match self.cursor.and_then(pos) {
+            Some(p) if down => (p + 1).min(last),
+            Some(p) => p.saturating_sub(1),
+            None if down => 0,
+            None => last,
+        };
+        let from = self.anchor.and_then(pos).filter(|_| shift).unwrap_or(to);
+        self.ids.clear();
+        self.ids.extend(&visible[from.min(to)..=from.max(to)]);
+        self.anchor = Some(visible[from]);
+        self.cursor = Some(visible[to]);
+        Some(to)
     }
 
     pub fn select_all(&mut self, visible: &[Id]) {
@@ -103,8 +127,7 @@ impl Selection {
     }
 
     pub fn clear(&mut self) {
-        self.ids.clear();
-        self.anchor = None;
+        *self = Selection::default();
     }
 
     /// Forgets ids that are no longer shown (removed, or filtered out).
@@ -112,6 +135,9 @@ impl Selection {
         self.ids.retain(|id| visible.contains(id));
         if self.anchor.is_some_and(|a| !visible.contains(&a)) {
             self.anchor = None;
+        }
+        if self.cursor.is_some_and(|c| !visible.contains(&c)) {
+            self.cursor = None;
         }
     }
 
@@ -281,6 +307,30 @@ mod tests {
         assert_eq!(s.ids().len(), 5);
         s.retain_visible(&[10, 12]);
         assert_eq!(s.ids(), [10, 12]);
+    }
+
+    #[test]
+    fn selection_with_the_arrow_keys() {
+        let visible = [14, 13, 12, 11, 10]; // not in the order of the ids
+        let mut s = Selection::default();
+        assert_eq!(s.step(true, false, &[]), None);
+        assert_eq!(s.step(true, false, &visible), Some(0));
+        s.click(12, false, false, &visible);
+        assert_eq!(s.step(true, true, &visible), Some(3));
+        assert_eq!(s.step(true, true, &visible), Some(4));
+        assert_eq!(s.step(true, true, &visible), Some(4)); // the end
+        assert_eq!(s.ids(), [10, 11, 12]);
+        for _ in 0..3 {
+            s.step(false, true, &visible); // back, and past the start of the range
+        }
+        assert_eq!(s.ids(), [12, 13]);
+        assert_eq!(s.step(false, false, &visible), Some(0)); // no Shift: only this
+        assert_eq!(s.ids(), [14]);
+        s.click(12, false, true, &visible);
+        s.step(true, true, &visible); // goes on from a Shift+click
+        assert_eq!(s.ids(), [11, 12, 13, 14]);
+        s.retain_visible(&[14, 13]);
+        assert_eq!(s.step(false, false, &[14, 13]), Some(1)); // its row is gone
     }
 
     #[test]
