@@ -166,7 +166,7 @@ rget add --clipboard --filter .iso -y   # only .iso links, no questions
 rget add -i links.txt -d ~/isos         # every link in a text file (# lines are skipped)
 some-script | rget add -i -             # links from standard input
 
-rget ls                 # the list, with progress, speed and ETA
+rget ls                 # the list, with progress, speed and ETA (finished: average speed)
 rget watch              # the same, refreshed every second (Ctrl-C to quit)
 rget info 3             # everything about download #3
 
@@ -179,7 +179,7 @@ rget clean              # remove finished downloads from the list (files stay)
 
 ```
   ID  STATE      DONE                   SIZE        SPEED      ETA  NAME
-   1  done     100.0%              100.0 MiB                        100MB.bin
+   1  done     100.0%              100.0 MiB   18.7 MiB/s           100MB.bin
    2  running   42.0%     2.0 GiB / 4.7 GiB   24.3 MiB/s     1:52  ubuntu.iso
    3  queued                                                        backup.tar.gz
    4  failed                                                        old.bin  (HTTP 404)

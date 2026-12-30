@@ -137,6 +137,7 @@ struct Actor {
 struct Running {
     cancel: CancellationToken,
     progress: watch::Receiver<Progress>,
+    started: Instant,
     speed: Speed,
     bps: u64,
     /// Why it is being stopped, if it is.
@@ -474,6 +475,7 @@ impl Actor {
             Running {
                 cancel,
                 progress: progress_rx,
+                started: Instant::now(),
                 speed: Speed::default(),
                 bps: 0,
                 stop: None,
@@ -495,6 +497,12 @@ impl Actor {
             }
             d.downloaded = p.downloaded;
             d.total = p.total.or(d.total);
+            let took = p
+                .received_at
+                .unwrap_or_else(Instant::now)
+                .saturating_duration_since(run.started);
+            d.received += p.received;
+            d.active_ms += took.as_millis() as u64;
         }
 
         if let Some(Stop::Remove { delete_files }) = run.stop {

@@ -142,6 +142,11 @@ pub struct Progress {
     pub retries: u32,
     /// Most recent retryable error.
     pub last_error: Option<String>,
+    /// Bytes received by this run: without what earlier ones left on disk. Updated whenever
+    /// a transfer ends, not while it runs.
+    pub received: u64,
+    /// When the last byte was in: checking and renaming the file come after that.
+    pub received_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -928,6 +933,8 @@ async fn transfer(
     workers_cancel.cancel();
     while workers.join_next().await.is_some() {}
     s.ctrl = lock(&shared).ctrl.clone();
+    let received = lock(&shared).received;
+    progress.send_modify(|p| p.received += received);
     report_reconnects(&shared, progress);
     s.persist().await.map_err(End::Fail)?;
     publish(progress, s);
@@ -1277,7 +1284,10 @@ async fn finish(
     req: &Request,
     progress: &watch::Sender<Progress>,
 ) -> Result<Finished, Error> {
-    progress.send_modify(|p| p.phase = Phase::Verifying);
+    progress.send_modify(|p| {
+        p.phase = Phase::Verifying;
+        p.received_at = Some(Instant::now());
+    });
     let size = s.ctrl.downloaded();
     let part = filename::part_path(&s.dir, &s.name);
     let file = s.file.clone();

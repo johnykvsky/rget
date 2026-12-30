@@ -304,7 +304,9 @@ fn table(downloads: &[Download]) -> String {
         let speed = if running && d.speed > 0 {
             format!("{}/s", human(d.speed))
         } else {
-            String::new()
+            d.average_speed()
+                .map(|s| format!("{}/s", human(s)))
+                .unwrap_or_default()
         };
         let eta = d.eta().map(|s| hms(s as f64)).unwrap_or_default();
         let mut name = d.display_name();
@@ -399,6 +401,9 @@ pub async fn info(id: Id, json: bool) -> anyhow::Result<()> {
     rows.push(("added", time(d.added_at)));
     if let Some(t) = d.finished_at {
         rows.push(("finished", time(t)));
+    }
+    if let Some(s) = d.average_speed() {
+        rows.push(("average speed", format!("{}/s", human(s))));
     }
     for (k, v) in rows {
         outln!("{k:>15}  {v}");

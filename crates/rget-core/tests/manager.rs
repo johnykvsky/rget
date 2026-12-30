@@ -111,6 +111,7 @@ async fn downloads_added_items() {
         assert_eq!(d.file_name.as_deref(), Some(name));
         assert_eq!(d.total, Some(srv.expected().len() as u64));
         assert!(d.finished_at.is_some());
+        assert_eq!(d.received, srv.expected().len() as u64);
         assert!(std::fs::read(dir.path().join(name)).unwrap() == srv.expected());
     }
     assert_eq!(ids.len(), 2);
@@ -154,8 +155,12 @@ async fn pause_and_resume() {
     srv.set(|c| c.chunk_delay = Duration::from_millis(50));
     let dir = tempfile::tempdir().unwrap();
     let (h, _) = start(Store::in_memory());
+    let started = std::time::Instant::now();
     let id = add(&h, vec![item(srv.url("/p.bin"), dir.path())]).await[0];
+    wait_until(&h, "running", |l| l[0].state == State::Running).await;
+    let running = std::time::Instant::now();
     wait_until(&h, "progress", |l| l[0].downloaded > 512 * 1024).await;
+    let first_run = running.elapsed();
 
     assert_eq!(
         count(
@@ -186,8 +191,17 @@ async fn pause_and_resume() {
         ),
         1
     );
-    wait_until(&h, "done", all_done).await;
+    let l = wait_until(&h, "done", all_done).await;
     assert!(std::fs::read(dir.path().join("p.bin")).unwrap() == srv.expected());
+    // Both runs count for the average speed, the pause between them does not.
+    assert!(l[0].received >= srv.expected().len() as u64);
+    assert!(l[0].average_speed().is_some());
+    let active = Duration::from_millis(l[0].active_ms);
+    assert!(
+        active < started.elapsed() - Duration::from_millis(300),
+        "{active:?} includes the pause"
+    );
+    assert!(active > first_run, "{active:?} lacks the first run");
     let resumed = &srv.log()[before..];
     assert!(
         resumed.iter().all(|l| range_start(l) != Some(0)),

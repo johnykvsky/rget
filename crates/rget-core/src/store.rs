@@ -57,6 +57,10 @@ struct Record {
     added_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     finished_at: Option<i64>,
+    #[serde(default)]
+    received: u64,
+    #[serde(default)]
+    active_ms: u64,
 }
 
 impl From<&Record> for Download {
@@ -74,6 +78,8 @@ impl From<&Record> for Download {
             sha256: r.sha256.clone(),
             added_at: r.added_at,
             finished_at: r.finished_at,
+            received: r.received,
+            active_ms: r.active_ms,
             speed: 0,
             connections: 0,
             retries: 0,
@@ -97,6 +103,8 @@ impl From<&Download> for Record {
             sha256: d.sha256.clone(),
             added_at: d.added_at,
             finished_at: d.finished_at,
+            received: d.received,
+            active_ms: d.active_ms,
         }
     }
 }
@@ -188,6 +196,8 @@ impl Store {
                     sha256: None,
                     added_at: now_unix(),
                     finished_at: None,
+                    received: 0,
+                    active_ms: 0,
                 });
             }
             ids
@@ -449,6 +459,28 @@ mod tests {
         std::fs::remove_dir(&block).unwrap();
         s.flush().unwrap();
         assert_eq!(Store::open(&path).unwrap().list()[0].state, State::Done);
+    }
+
+    /// Lists written before the average speed was measured still load.
+    #[test]
+    fn old_list_has_no_average_speed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("downloads.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"next_id":1,"downloads":[{"id":1,"url":"http://x/a","dir":"/dl",
+                "state":"done","downloaded":5000,"total":5000,"added_at":1,"finished_at":3}]}"#,
+        )
+        .unwrap();
+        let mut s = Store::open(&path).unwrap();
+        let mut d = s.get(1).unwrap();
+        assert_eq!(d.average_speed(), None);
+
+        (d.received, d.active_ms) = (5000, 2000);
+        s.update(&d);
+        s.flush().unwrap();
+        let d = Store::open(&path).unwrap().get(1).unwrap();
+        assert_eq!(d.average_speed(), Some(2500));
     }
 
     #[test]

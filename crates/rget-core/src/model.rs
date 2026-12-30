@@ -105,6 +105,12 @@ pub struct Download {
     /// Unix seconds.
     pub added_at: i64,
     pub finished_at: Option<i64>,
+    /// Bytes received and the milliseconds that took, over all runs: time spent paused or
+    /// queued does not count. 0 for downloads from versions that did not measure it.
+    #[serde(default)]
+    pub received: u64,
+    #[serde(default)]
+    pub active_ms: u64,
 
     // Live, not stored.
     /// Bytes per second.
@@ -133,6 +139,14 @@ impl Download {
 
     pub fn path(&self) -> Option<PathBuf> {
         self.file_name.as_ref().map(|n| self.dir.join(n))
+    }
+
+    /// Average speed of a finished download in bytes per second, if it was measured.
+    pub fn average_speed(&self) -> Option<u64> {
+        if self.state != State::Done || self.received == 0 || self.active_ms == 0 {
+            return None;
+        }
+        Some((u128::from(self.received) * 1000 / u128::from(self.active_ms)) as u64)
     }
 
     /// Seconds left at the current speed.

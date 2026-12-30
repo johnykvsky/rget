@@ -624,6 +624,9 @@ impl App {
                     row.col(|ui| {
                         if d.state == State::Running {
                             ui.label(format!("{}/s", human(d.speed)));
+                        } else if let Some(s) = d.average_speed() {
+                            ui.weak(format!("{}/s", human(s)))
+                                .on_hover_text("Average download speed");
                         }
                     });
                     row.col(|ui| {
@@ -768,6 +771,9 @@ impl App {
                         row(ui, "Added", ago(d.added_at));
                         if let Some(f) = d.finished_at {
                             row(ui, "Finished", ago(f));
+                        }
+                        if let Some(s) = d.average_speed() {
+                            row(ui, "Average speed", format!("{}/s", human(s)));
                         }
                         if let Some(c) = &d.options.checksum {
                             let verified = if d.state == State::Done {
@@ -1204,6 +1210,8 @@ mod tests {
                 sha256: None,
                 added_at: 0,
                 finished_at: None,
+                received: 0,
+                active_ms: 0,
                 speed: 0,
                 connections: 0,
                 retries: 0,

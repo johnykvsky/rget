@@ -266,6 +266,8 @@ mod tests {
             sha256: None,
             added_at: 0,
             finished_at: None,
+            received: 0,
+            active_ms: 0,
             speed: 1024,
             connections: 0,
             retries: 0,
